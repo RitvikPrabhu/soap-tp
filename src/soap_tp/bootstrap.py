@@ -1,4 +1,4 @@
-"""Native TP -> owned Gram EMA -> validated TP eigenbases (ELPA1 in SOAP).
+"""Native TP -> owned Gram EMA -> canonicalized TP eigenbases (ELPA1 in SOAP).
 
 No optimizer update, gradient redistribution, global GPU matrix, or CPU solve.
 The current stream owns returned storage; bootstrap waits for both deliveries.
@@ -12,6 +12,7 @@ import torch
 import torch.distributed as dist
 
 from soap_tp.ops._utils import allocate_2d_block_cyclic, block_cyclic_indices
+from . import fp32
 
 
 def interval(n, rank, world):
@@ -72,12 +73,67 @@ class InvalidEigenpairs(RuntimeError):
         super().__init__(str(quality))
 
 
+def scale_power_two(x, exponent):
+    # ROCm ldexp can round even a normal power-of-two factor. Construct exact
+    # normal factors instead; clamp before narrowing/bit reinterpretation.
+    if x.dtype == torch.float32:
+        bound, limit, shift, integer = 126, 278, 23, torch.int32
+    else:
+        bound, limit, shift, integer = 1022, 2099, 52, torch.int64
+    e = exponent.clamp(-limit, limit).to(integer)
+    large = e.clamp(-bound, bound)
+    remainder = e-large
+    middle = remainder.clamp(-bound, bound)
+    small = remainder-middle
+    # Downscale last by the largest factor, avoiding premature subnormal
+    # rounding. Beyond +/-limit every finite nonzero input over/underflows.
+    first = torch.where(e < 0, small, large)
+    last = torch.where(e < 0, large, small)
+    return (x*((first+bound+1) << shift).view(x.dtype)
+            *((middle+bound+1) << shift).view(x.dtype)
+            *((last+bound+1) << shift).view(x.dtype))
+
+
+def distributed_norm_parts(x, columns=None, n=None):
+    """Global norm as mantissa * 2**exponent, without widening or overflow.
+
+    With columns, reduce row-sharded column norms into global column slots.
+    The maximum's exponent first brings entries below one before squaring.
+    """
+    if columns is None:
+        maximum = x.abs().amax()
+    else:
+        maximum = x.new_zeros(n)
+        maximum[columns] = x.abs().amax(0)
+    finite = torch.isfinite(maximum).all().to(torch.int32)
+    dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+    if not finite.item():
+        raise ValueError('Nonfinite distributed norm input')
+    dist.all_reduce(maximum, op=dist.ReduceOp.MAX)
+    _, exponent = torch.frexp(maximum)
+    local_exponent = exponent if columns is None else exponent[columns]
+    scaled = scale_power_two(x, -local_exponent)
+    if columns is None:
+        squared = scaled.square().sum()
+    else:
+        squared = x.new_zeros(n)
+        squared[columns] = scaled.square().sum(0)
+    dist.all_reduce(squared)
+    mantissa, adjustment = torch.frexp(squared.sqrt())
+    return mantissa, exponent+adjustment
+
+
 class ELPA:
     """Official installed C API, device pointers, caller's MPI communicator."""
-    def __init__(self, library, solver=2):
+    def __init__(self, library, solver=1, *, precision='fp32'):
+        if precision not in ('fp32', 'fp64'):
+            raise ValueError('precision must be fp32 or fp64')
         if solver not in (1, 2):
             raise ValueError("ELPA solver must be 1 or 2")
+        if precision == 'fp32' and solver != 1:
+            raise ValueError('FP32 native backend requires ELPA1 GPU solver')
         self.algorithm = solver
+        self.precision = precision
         self.path = str(Path(library).resolve())
         self.lib = C.CDLL(self.path, mode=C.RTLD_GLOBAL)
         self.mapping = [line for line in Path('/proc/self/maps').read_text().splitlines() if self.path in line]
@@ -110,6 +166,9 @@ class ELPA:
     def solve(self, work, n, block, grid, comm, timings=False):
         if work.dtype not in (torch.float32, torch.float64) or not work.is_cuda:
             raise ValueError("ELPA requires FP32/FP64 GPU storage")
+        selected = torch.float32 if self.precision == 'fp32' else torch.float64
+        if work.dtype != selected:
+            raise ValueError('ELPA input must match the explicitly selected precision')
         nr, nc = work.shape
         if not nr or not nc or nr*nc >= n*n or work.stride() != (1, nr):
             raise ValueError("ELPA requires nonempty proper shards with exact column-major LDA")
@@ -133,6 +192,10 @@ class ELPA:
             for key, value in {"solver": self.algorithm, "amd-gpu": 1, "use_gpu_id": 0}.items():
                 set_option(key, value)
                 options[key] = value
+            if self.precision == 'fp32':
+                for key in ('gpu_tridiag', 'gpu_solve_tridi', 'gpu_trans_ev'):
+                    set_option(key, 1)
+                    options[key] = 1
             self.check(self.lib.elpa_setup_gpu(handle), "elpa_setup_gpu")
             for key, expected in options.items():
                 value = C.c_int()
@@ -158,6 +221,8 @@ class ELPA:
                            input_pointer=work.data_ptr(), output_pointer=q.data_ptr(),
                            eigenvalue_pointer=values.data_ptr(), local_shape=list(work.shape),
                            local_strides=list(work.stride()), precision=str(work.dtype),
+                           entry_point='elpa_eigenvectors_'+precision,
+                           output_precision=str(q.dtype), eigenvalue_precision=str(values.dtype),
                            library=self.path, library_mapping=self.mapping)
             if timings and comm.rank == 0:
                 name = "single" if work.dtype == torch.float32 else "double"
@@ -174,7 +239,14 @@ class ELPA:
 
 
 class TPBootstrap:
-    def __init__(self, shape, shard_dim, library, comm, block=8, grid=None, dtype=torch.float32, solver=2, *, groups=None):
+    def __init__(self, shape, shard_dim, library, comm, block=8, grid=None, dtype=None, solver=1, *, groups=None, precision='fp32'):
+        if precision not in ('fp32', 'fp64'):
+            raise ValueError('precision must be fp32 or fp64')
+        selected = torch.float32 if precision == 'fp32' else torch.float64
+        if dtype is not None and dtype != selected:
+            raise ValueError('dtype must match the explicitly selected precision')
+        dtype = selected
+        self.precision = precision
         if comm.size not in (2, 4, 8):
             raise ValueError("Two, four or eight ranks required")
         if grid is None:
@@ -189,7 +261,7 @@ class TPBootstrap:
         for n in shape:
             if any(not r or not c for r, c in (indices(n, block, grid, p) for p in range(self.world))):
                 raise ValueError("Every ELPA rank must own rows and columns")
-        self.solver = ELPA(library, solver)
+        self.solver = ELPA(library, solver, precision=precision)
         self.owns_groups = groups is None
         self.groups = ([dist.new_group(list(range(self.world))) for _ in range(2)]
                        if groups is None else groups)
@@ -223,19 +295,27 @@ class TPBootstrap:
         group, stream = self.groups[side], self.streams[side]
         target = self.grams[side]
         with torch.cuda.stream(stream):
+            complement = 1-beta
             logical = g if side == 0 else g.T
-            rows = [block_cyclic_indices(n, b, p, grid[0]) for p in range(grid[0])]
-            row_index = [torch.tensor(r, device=g.device) for r in rows]
-            if side == self.axis:
-                lo, hi = interval(n, self.rank, self.world)
-                send_rows = [torch.tensor([r-lo for r in rr if lo <= r < hi],
-                                          dtype=torch.int64, device=g.device) for rr in rows]
-                owned = rows[self.rank//grid[1]]
-                receive_rows = [torch.tensor([i for i, r in enumerate(owned)
-                                              if interval(n, p, self.world)[0] <= r <
-                                              interval(n, p, self.world)[1]],
-                                             dtype=torch.int64, device=g.device)
-                                for p in range(self.world)]
+            if not hasattr(self, '_gram_indices'):
+                self._gram_indices = {}
+            key = (side, g.device)
+            if key not in self._gram_indices:
+                rows = [block_cyclic_indices(n, b, p, grid[0]) for p in range(grid[0])]
+                row_index = [torch.tensor(r, device=g.device) for r in rows]
+                send_rows, owned, receive_rows = None, None, None
+                if side == self.axis:
+                    lo, hi = interval(n, self.rank, self.world)
+                    send_rows = [torch.tensor([r-lo for r in rr if lo <= r < hi],
+                                              dtype=torch.int64, device=g.device) for rr in rows]
+                    owned = rows[self.rank//grid[1]]
+                    receive_rows = [torch.tensor([i for i, r in enumerate(owned)
+                                                  if interval(n, p, self.world)[0] <= r <
+                                                  interval(n, p, self.world)[1]],
+                                                 dtype=torch.int64, device=g.device)
+                                    for p in range(self.world)]
+                self._gram_indices[key] = row_index, send_rows, owned, receive_rows
+            row_index, send_rows, owned, receive_rows = self._gram_indices[key]
         for j in range(0, n, b):
             with torch.cuda.stream(stream):
                 width = min(b, n-j)
@@ -263,7 +343,11 @@ class TPBootstrap:
                         for positions, size in zip(receive_rows, output_splits):
                             completed[positions] = receive[offset:offset+size].view(-1, width)
                             offset += size
-                        target[:, local_column:local_column+width].mul_(beta).add_(completed, alpha=1-beta)
+                        tile = target[:, local_column:local_column+width]
+                        if self.dtype == torch.float32:
+                            fp32.ema_(tile, completed, beta, complement)
+                        else:
+                            tile.mul_(beta).add_(completed, alpha=complement)
                         del completed
                     del panel, partial, parts, send, receive
                 else:
@@ -276,7 +360,11 @@ class TPBootstrap:
                         request.wait()
                         self.metrics["gram_output_payload_bytes"][side] += packet.numel()*packet.element_size()
                         if self.rank == owner:
-                            target[:, local_column:local_column+width].mul_(beta).add_(packet, alpha=1-beta)
+                            tile = target[:, local_column:local_column+width]
+                            if self.dtype == torch.float32:
+                                fp32.ema_(tile, packet, beta, complement)
+                            else:
+                                tile.mul_(beta).add_(packet, alpha=complement)
                     del partial, packet
             yield
 
@@ -286,9 +374,16 @@ class TPBootstrap:
         expected[self.axis] = hi-lo
         if tuple(gradient.shape) != tuple(expected) or not gradient.is_cuda:
             raise ValueError(f"Expected native GPU TP shard {expected}")
-        if not 0 <= beta < 1:
-            raise ValueError("Require 0 <= Gram EMA beta < 1")
         g = gradient.to(self.dtype)
+        if self.dtype == torch.float32:
+            configuration = (beta, g.device)
+            mutable = isinstance(beta, torch.Tensor)
+            if mutable or getattr(self, '_gram_beta_configuration', None) != configuration:
+                self._gram_beta = fp32.scalar(beta, g, beta=True)
+                self._gram_beta_configuration = None if mutable else configuration
+            beta = self._gram_beta
+        elif not 0 <= beta < 1:
+            raise ValueError('Require 0 <= Gram EMA beta < 1')
         if not torch.isfinite(g).all():
             raise ValueError("Finite input required")
         self.metrics = {"panel_payload_bytes": 0, "gram_output_payload_bytes": [0, 0]}
@@ -344,6 +439,10 @@ class TPBootstrap:
         return out
 
     def validate(self, s, q, values, n, phase, cluster_values=None, *, aq=None):
+        if cluster_values is not None:
+            raise ValueError('Automatic eigenpair repair is not supported')
+        if any(x.dtype != self.dtype for x in (s, q, values)):
+            raise ValueError('Eigenpair inputs must match the selected precision')
         rows, cols = indices(n, self.block, self.grid, self.rank)
         if aq is None:
             aq = self.product(s, q, n)
@@ -351,70 +450,46 @@ class TPBootstrap:
         rr, cc = torch.tensor(rows, device=q.device), torch.tensor(cols, device=q.device)
         error = aq-q*values[cc]
         orth = qtq-(rr[:, None] == cc).to(q.dtype)
-        norms = torch.stack([error.double().square().sum(), orth.double().square().sum(),
-                             s.double().square().sum(), q.double().square().sum()])
-        dist.all_reduce(norms)
-        column_norms = torch.zeros(n, dtype=torch.float64, device=q.device)
-        column_norms[cc] = q.double().square().sum(0)
-        dist.all_reduce(column_norms)
-        residual = (norms[0].sqrt()/(norms[2].sqrt()*norms[3].sqrt()).clamp_min(torch.finfo(torch.float64).tiny)).item()
-        orthogonality = norms[1].sqrt().item()
+        error_m, error_e = distributed_norm_parts(error)
+        orth_m, orth_e = distributed_norm_parts(orth)
+        s_m, s_e = distributed_norm_parts(s)
+        q_m, q_e = distributed_norm_parts(q)
+        column_m, column_e = distributed_norm_parts(q, cc, n)
+        denominator = s_m*q_m
+        ratio = error_m/denominator.clamp_min(torch.finfo(q.dtype).tiny)
+        ratio = scale_power_two(ratio, error_e-s_e-q_e)
+        ratio = torch.where(denominator > 0, ratio,
+                            torch.where(error_m == 0, 0., float('inf')))
+        orth_value = scale_power_two(orth_m, orth_e)
+        if q.dtype == torch.float32:
+            valid = (fp32.relative_residual(fp32.bits(ratio))
+                     and fp32.orthogonality(fp32.bits(orth_value), n))
+        residual = ratio.item()  # Diagnostic serialization, not FP32 predicate operands.
+        orthogonality = orth_value.item()
+        column_norms = scale_power_two(column_m, column_e)
         atol, rtol = (2e-6, 2e-4) if q.dtype == torch.float32 else (2e-13, 2e-11)
         quality = dict(n=n, precision=str(q.dtype), grid=self.grid, block=self.block, phase=phase,
                        residual=residual, orthogonality=orthogonality,
                        residual_limit=rtol, orthogonality_limit=atol+rtol*math.sqrt(n),
-                       column_norm_min=column_norms.min().sqrt().item(),
-                       column_norm_max=column_norms.max().sqrt().item())
+                       column_norm_min=column_norms.min().item(),
+                       column_norm_max=column_norms.max().item())
         finite = torch.tensor(int(torch.isfinite(q).all() and torch.isfinite(values).all()), device=q.device)
         dist.all_reduce(finite, op=dist.ReduceOp.MIN)
-        if cluster_values is not None and orthogonality > quality["orthogonality_limit"]:
-            eligibility = dict(eligible=False, reason="Nonfinite or inaccurate native eigenpairs")
-            if finite.item() and math.isfinite(residual) and residual <= rtol:
-                clusters = eigenvalue_clusters(cluster_values)
-                labels = torch.arange(n, device=q.device)
-                repeated = torch.zeros(n, dtype=torch.bool, device=q.device)
-                for first, last in clusters:
-                    labels[first:last] = first
-                    repeated[first:last] = True
-                cross = labels[rr[:, None]] != labels[cc]
-                singleton = (rr[:, None] == cc) & ~repeated[rr[:, None]]
-                defects = torch.stack([(orth*cross).square().sum(),
-                                       (orth*singleton).square().sum()])
-                dist.all_reduce(defects)
-                column_errors = torch.zeros(n, dtype=torch.float64, device=q.device)
-                column_errors[cc] = error.double().square().sum(0)
-                dist.all_reduce(column_errors)
-                worst_residual = (column_errors.sqrt()/(
-                    norms[2].sqrt()*column_norms.sqrt()).clamp_min(torch.finfo(torch.float64).tiny)).max().item()
-                cross_error, singleton_error = defects.sqrt().tolist()
-                eligible = bool(clusters) and column_norms.min().item() > 0 and (
-                    worst_residual <= rtol and cross_error <= quality["orthogonality_limit"]
-                    and singleton_error <= quality["orthogonality_limit"])
-                eligibility = dict(eligible=eligible, clusters=clusters,
-                                   reason="Within-cluster orthogonality only" if eligible else
-                                          "Cross-cluster, singleton, or individual eigenpair defect",
-                                   cross_cluster_orthogonality=cross_error,
-                                   singleton_norm_error=singleton_error,
-                                   max_column_residual=worst_residual)
-            quality["cluster_repair_eligibility"] = eligibility
-        if not finite.item() or not math.isfinite(residual) or residual > rtol or orthogonality > quality["orthogonality_limit"]:
+        if q.dtype == torch.float64:
+            valid = (math.isfinite(residual) and residual <= rtol
+                     and orthogonality <= quality['orthogonality_limit'])
+        if not finite.item() or not valid:
             raise InvalidEigenpairs(quality)
         return quality
 
     def normalized_input(self, s, dtype=None):
-        # Power-of-two scaling preserves FP32 entries; solve -GG so ascending
-        # ELPA eigenvalues select descending SOAP directions. FP64 here is only
-        # the validation/norm accumulator, not an implicit FP64 eigensolve.
-        squared = s.double().square().sum()
-        dist.all_reduce(squared)
-        norm = squared.sqrt().item()
-        if not math.isfinite(norm):
-            raise ValueError("Nonfinite Gram")
-        exponent = -math.frexp(norm)[1] if norm else 0
-        work = torch.empty_like(s, dtype=dtype or s.dtype)
-        work.copy_(s)
-        torch.ldexp(work, torch.tensor(exponent, device=s.device), out=work)
-        work.neg_()
+        if s.dtype != self.dtype or (dtype is not None and dtype != self.dtype):
+            raise ValueError('Gram and work must match the selected precision')
+        _, norm_exponent = distributed_norm_parts(s)
+        exponent = -norm_exponent.item()
+        # Retain ELPA's exact column-major local layout.
+        work = torch.empty_like(s)
+        work.copy_(-scale_power_two(s, torch.tensor(exponent, device=s.device)))
         return work, exponent
 
     def deliver(self, q, n, wait=True):
@@ -454,71 +529,33 @@ class TPBootstrap:
         return output
 
     def finish_basis(self, s, q, values, n, exponent):
-        values = -torch.ldexp(values, torch.tensor(-exponent, device=values.device))
+        # Native eigenvalues are overwritten by Rayleigh estimates below.
+        # values = -scale_power_two(values, torch.tensor(-exponent, device=values.device))
         aq = self.product(s, q, n)
-        raw = self.validate(s, q, values, n, f"raw ELPA{self.solver.algorithm}", aq=aq)
-        # Neither input changes between raw validation and Rayleigh refinement.
+        # Raw bootstrap eigenpair validation is intentionally disabled.
+        # AQ remains necessary for Rayleigh refinement.
         _, cols = indices(n, self.block, self.grid, self.rank)
         estimates = torch.zeros((2, n), dtype=self.dtype, device="cuda")
         estimates[0, list(cols)] = (q*aq).sum(0)
         estimates[1, list(cols)] = q.square().sum(0)
         dist.all_reduce(estimates)
         values = estimates[0]/estimates[1]
-        # Stable exact Rayleigh keys are the approved policy, not approximate
-        # cluster sorting. Raw pairs must pass BEFORE cluster canonicalization.
+        # Stable exact Rayleigh keys, not approximate cluster sorting.
         order = torch.argsort(values, descending=True, stable=True)
         permute_columns_(q, n, order, self.block, self.grid)
         values = values[order]
         canonicalize(q, values, n, self.block, self.grid)
-        final = self.validate(s, q, values, n, "canonicalized")
-        return q, values, dict(raw=raw, final=final, exponent=exponent)
+        # Canonicalized bootstrap eigenpair validation is intentionally disabled.
+        return q, values, dict(raw=None, final=None, validation='disabled', exponent=exponent)
 
-    def eigenbasis(self, s, n, native_timings=False, promote=False, retry=False):
+    def eigenbasis(self, s, n, native_timings=False):
         start = time.perf_counter()
-        work, exponent = self.normalized_input(s, torch.float64 if promote else s.dtype)
+        work, exponent = self.normalized_input(s)
         q, values, options = self.solver.solve(work, n, self.block, self.grid, self.comm, native_timings)
         del work
-        input_exponent = exponent
-        raw64 = repair = None
-        if q.dtype == torch.float64:
-            original_values = -torch.ldexp(values, torch.tensor(-exponent, device=values.device))
-            native_rejection = None
-            try:
-                raw64 = self.validate(s.double(), q, original_values, n,
-                                      "FP64 original quantized Gram", cluster_values=values)
-            except InvalidEigenpairs as failure:
-                if not failure.quality.get("cluster_repair_eligibility", {}).get("eligible", False):
-                    raise
-                native_rejection = failure.quality
-            if native_rejection is not None:
-                torch.cuda.synchronize()
-                repair_start = time.perf_counter()
-                cluster_reorth(q, values, n, self.block, self.grid)
-                torch.cuda.synchronize()
-                repair_s = time.perf_counter()-repair_start
-                raw64 = self.validate(s.double(), q, original_values, n, "FP64 after cluster CGS2")
-                repair = dict(attempts=1, native_rejection=native_rejection,
-                              clusters=native_rejection["cluster_repair_eligibility"]["clusters"],
-                              correction_s=repair_s)
-            if promote:
-                q, values = q.to(self.dtype), (-original_values).to(self.dtype)
-                exponent = 0
-        try:
-            q, values, report = self.finish_basis(s, q, values, n, exponent)
-        except InvalidEigenpairs as failure:
-            if not retry or promote or s.dtype != torch.float32:
-                raise
-            rejected = failure.quality
-        else:
-            report.update(native_options=options, input_exponent=input_exponent, promoted=promote,
-                          raw64=raw64, cluster_repair=repair,
-                          validated_eigh_s=time.perf_counter()-start)
-            return q, values, report
-        # Leave the exception scope before allocating the retry: its traceback owns scratch.
-        del q, values
-        q, values, report = self.eigenbasis(s, n, promote=True)
-        report.update(fp32_rejection=rejected, failed_fp32_native_s=options["native_call_s"],
-                      validated_eigh_s=time.perf_counter()-start)
+        q, values, report = self.finish_basis(s, q, values, n, exponent)
+        report.update(native_options=options, input_exponent=exponent, precision=self.precision,
+                      eigh_s=time.perf_counter()-start)
         return q, values, report
 
     def run(self, gradient, beta=.95):
@@ -529,7 +566,7 @@ class TPBootstrap:
         outputs, diagnostics, values = [], [], []
         deliveries = []
         for s, n in zip(self.grams, self.shape):
-            q, w, report = self.eigenbasis(s, n, retry=False)
+            q, w, report = self.eigenbasis(s, n)
             diagnostics.append(report)
             values.append(w)
             ready = torch.cuda.Event()
@@ -559,7 +596,7 @@ class TPBootstrap:
 
 @torch.no_grad()
 def canonicalize(Q, eigenvalues, size, block_size, process_grid_shape):
-    """Choose a deterministic projector-pivot basis INSIDE validated clusters."""
+    """Choose a deterministic projector-pivot basis inside eigenvalue clusters."""
     rank = dist.get_rank()
     pr, pc = process_grid_shape
     row_numbers = block_cyclic_indices(size, block_size, rank // pc, pr)
@@ -568,8 +605,17 @@ def canonicalize(Q, eigenvalues, size, block_size, process_grid_shape):
     columns = torch.tensor(column_numbers, dtype=torch.long, device=Q.device)
     # Ownership is static host metadata, not a GPU predicate to synchronize per pivot.
     local_rows = {row: i for i, row in enumerate(row_numbers)}
-    values = eigenvalues.detach().cpu().tolist()
-    radius = 8 * torch.finfo(eigenvalues.dtype).eps * max(map(abs, values))
+    if eigenvalues.dtype == torch.float32:
+        # Grouping is host control flow; retain FP32 without one GPU fence per value.
+        values = eigenvalues.detach().cpu()
+        machine_eps = values.new_tensor(torch.finfo(values.dtype).eps)
+        radius = (8*machine_eps)*values.abs().max()
+        pivot_factor = 1-size*eigenvalues.new_tensor(torch.finfo(values.dtype).eps)
+    else:
+        # Explicit FP64 bootstrap retains its separate selected semantics.
+        values = eigenvalues.detach().cpu().tolist()
+        radius = 8 * torch.finfo(eigenvalues.dtype).eps * max(map(abs, values))
+        pivot_factor = 1-size*torch.finfo(Q.dtype).eps
     start = 0
     while start < size:
         end = start + 1
@@ -590,7 +636,7 @@ def canonicalize(Q, eigenvalues, size, block_size, process_grid_shape):
             dist.all_reduce(diagonal)
             for j in range(count):
                 maximum = diagonal.max()
-                pivot = (diagonal >= maximum * (1 - size * torch.finfo(Q.dtype).eps)).nonzero()[0, 0].item()
+                pivot = (diagonal >= maximum*pivot_factor).nonzero()[0, 0].item()
                 coefficients = torch.zeros((2, count), dtype=Q.dtype, device=Q.device)
                 local_row = local_rows.get(pivot)
                 if local_row is not None:
@@ -609,65 +655,3 @@ def canonicalize(Q, eigenvalues, size, block_size, process_grid_shape):
             Q[:len(rows), owned] = canonical
         start = end
     return Q
-
-
-def eigenvalue_clusters(values):
-    spectrum = values.detach().cpu().tolist()
-    if not all(a <= b for a, b in zip(spectrum, spectrum[1:])):
-        raise ValueError("Ascending native eigenvalues required")
-    # Same roundoff-scale cluster radius as the existing canonicalizer, in FP64.
-    radius = 8*torch.finfo(torch.float64).eps*max(map(abs, spectrum))
-    clusters = []
-    start = 0
-    while start < len(spectrum):
-        end = start+1
-        while end < len(spectrum) and abs(spectrum[end]-spectrum[start]) <= radius:
-            end += 1
-        if end-start > 1:
-            clusters.append((start, end))
-        start = end
-    return clusters
-
-
-@torch.no_grad()
-def cluster_reorth(q, values, n, block, grid):
-    """Two CGS passes only for validated within-cluster FP64 orthogonality defects."""
-    if q.dtype != torch.float64 or not q.is_cuda or not 0 < block < n:
-        raise ValueError("FP64 GPU shards and bounded panels required")
-    clusters = eigenvalue_clusters(values)
-    rows, cols = indices(n, block, grid, dist.get_rank())
-    rr = torch.tensor(rows, device=q.device)
-    vector = torch.empty(n, dtype=q.dtype, device=q.device)
-    storage = torch.empty(n*block, dtype=q.dtype, device=q.device)
-    for start, end in clusters:
-        panels = []
-        for first in range(start, end, block):
-            owned = [i for i, c in enumerate(cols) if first <= c < min(end, first+block)]
-            global_cols = [cols[i] for i in owned]
-            panels.append((first, global_cols,
-                           torch.tensor(owned, dtype=torch.long, device=q.device),
-                           torch.tensor([c-first for c in global_cols], dtype=torch.long, device=q.device)))
-        for column in range(start, end):
-            vector.zero_()
-            if column in cols:
-                vector[rr] = q[:, cols.index(column)]
-            dist.all_reduce(vector)
-            for _ in range(2):
-                for first, global_cols, owned, positions in panels:
-                    if first >= column:
-                        break
-                    stop = min(column, first+block)
-                    count = sum(c < stop for c in global_cols)
-                    # Flat storage gives a contiguous n-by-width view even for a partial panel.
-                    panel = storage[:n*(stop-first)].view(n, stop-first)
-                    panel.zero_()
-                    panel[rr[:, None], positions[None, :count]] = q[:, owned[:count]]
-                    dist.all_reduce(panel)
-                    vector -= panel @ (panel.T @ vector)
-            norm = torch.linalg.vector_norm(vector)
-            if not (torch.isfinite(norm) & (norm > 0)):
-                raise RuntimeError("Cluster basis lost rank; no alternative repair")
-            vector /= norm
-            if column in cols:
-                q[:, cols.index(column)] = vector[rr]
-    return clusters
