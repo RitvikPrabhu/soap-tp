@@ -106,13 +106,14 @@ def test_normalization_extremes_and_boundary(engine):
     assert exponent == 145
     torch.testing.assert_close(work, -torch.eye(64)/16, rtol=0, atol=0)
 
-    # FP32 norm rounds up to the power-of-two boundary; FP64 stays below it.
-    s = torch.diag(torch.tensor([torch.nextafter(torch.tensor(1.), torch.tensor(0.)).item(), 2**-12]))
-    with FP32Only():
-        work, exponent = engine.normalized_input(s)
-    reference_exponent = -math.frexp(torch.linalg.vector_norm(s.double()).item())[1]
-    assert exponent == -1 and reference_exponent == 0
-    assert torch.equal(work, -s/2)
+    # Squared norms 13/16, 1 and 5/4 bracket an exact power-of-two boundary.
+    # Avoid near-midpoint sqrt rounding, which differs across CPU backends.
+    for diagonal, expected_exponent in [([.75, .5], 0), ([1., 0.], -1), ([1., .5], -1)]:
+        s = torch.diag(torch.tensor(diagonal))
+        with FP32Only():
+            work, exponent = engine.normalized_input(s)
+        assert exponent == expected_exponent
+        torch.testing.assert_close(work, -s*2.**expected_exponent, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('scale', [2.**-120, 1., 2.**120])
