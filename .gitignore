@@ -10,6 +10,8 @@ venv/
 build/
 dist/
 .DS_Store
+/research/
+/examples/
 
 # Experiment outputs
 outputs/
@@ -37,5 +39,4 @@ paper/*.toc
 *rough*
 
 build/*
-README.md
 *output*

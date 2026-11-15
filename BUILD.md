@@ -28,6 +28,11 @@ python -m pip install -r requirements.txt
 Install the appropriate CPU, CUDA, or ROCm PyTorch wheel before that command
 when the default PyTorch package is not correct for the machine.
 
+Install the Python package with `python -m pip install .`. Optional pybind
+extensions are selected only when their prefixes/build flags are provided;
+the package also ships its C++ and HIP sources. This does not compile the HIP
+panel library or install external native libraries automatically.
+
 `requirements.txt` builds mpi4py from source so it links to the active MPI
 instead of using a generic MPI wheel. Set `MPI4PY_BUILD_MPICC` to the active
 MPI C wrapper when explicit compiler selection is required:
@@ -164,3 +169,24 @@ export LD_LIBRARY_PATH="$PWD/build/elpa-install/$PROFILE/lib:$PWD/build/slate-in
 
 Use `DYLD_LIBRARY_PATH` instead on macOS. Also include non-system GPU or CCL
 library directories when their installation is not already discoverable.
+
+## Native FP32 TP panel library
+
+The full-factor TP optimizer uses a separate HIP panel/compact-T library, not
+SLATE QR. On Frontier with ROCm 7.0.2 and the gfx90a target, build it explicitly
+from the repository root:
+
+```bash
+mkdir -p build
+hipcc -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee \
+  --offload-arch=gfx90a -shared -fPIC src/soap_tp/csrc/blocked_panel_qr.hip \
+  -o build/libblocked_panel_qr.so
+export SOAP_BLOCKED_PANEL_LIBRARY="$PWD/build/libblocked_panel_qr.so"
+```
+
+Set that variable before importing `soap_tp`. Pass a separately validated ELPA1
+shared library to `DistributedSOAP(elpa_library=..., mpi_comm=...)`. Building
+the panel library or the generic ELPA profile above does not establish ELPA1
+numerical qualification. The full TP path requires matching MPI/Torch ranks and
+a supported multi-GPU ROCm configuration; CPU/CUDA low-level binding builds are
+not a substitute.

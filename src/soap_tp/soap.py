@@ -14,6 +14,12 @@ from .bootstrap import TPBootstrap, indices, interval
 from . import blocked_qr, fp32
 
 
+def _tuned_square(shape, world, grid):
+    return (world == 8 and (grid is None or tuple(grid) == (2, 4))
+            and len(shape) == 2 and shape[0] == shape[1]
+            and 1024 <= shape[0] <= 16384)
+
+
 @torch.no_grad()
 def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
               lr=.003, betas=(.95, .95), eps=1e-8, weight_decay=.01,
@@ -167,16 +173,10 @@ class TPRotation:
     def _baseline(self, x, direction):
         """Two distributed GEMMs, each completed before the next; local full mid."""
         m, n, axis = self.m, self.n, self.axis
-        begin = torch.cuda.Event(enable_timing=True)
-        begin.record()
-        completed = []
         # Forward overwrites every middle element; reverse overwrites every out element.
         middle = torch.empty_like(x) if direction == 'forward' else torch.zeros_like(x)
         out = torch.zeros_like(x) if direction == 'forward' else torch.empty_like(x)
         width = self.width
-        calls = 0
-        shapes = []
-        payload = 0
 
         def broadcast(piece, shape, owner):
             packet = self._broadcast_buffers.get(shape)
@@ -193,9 +193,6 @@ class TPRotation:
         if axis == 0:
             for start, stop, owner in panels(m, width, self.world, True):
                 lo, _ = bounds(m, owner, self.world)
-                b = stop-start
-                payload += b*n
-                shapes.append((b,n,x.shape[0]) if direction=='forward' else (x.shape[0],n,b))
                 if direction == 'forward':
                     piece = self.ql[:, start:stop].T @ x
                     dist.reduce(piece, dst=owner)
@@ -205,40 +202,25 @@ class TPRotation:
                     piece = broadcast(x[start-lo:stop-lo] if self.rank == owner else None,
                                       (stop-start, n), owner)
                     middle.addmm_(self.ql[:, start:stop], piece)
-                calls += 1
             for start, stop, owner in panels(n, width, self.world, True):
                 lo, _ = bounds(n, owner, self.world)
-                b = stop-start
-                payload += b*n
-                shapes.append((x.shape[0],n,b) if direction=='forward' else (x.shape[0],b,n))
                 piece = broadcast(self.qr[start-lo:stop-lo] if self.rank == owner else None,
                                   (stop-start, n), owner)
                 if direction == 'forward':
                     out.addmm_(middle[:, start:stop], piece)
                 else:
                     out[:, start:stop] = middle @ piece.T
-                    event = torch.cuda.Event(enable_timing=True)
-                    event.record()
-                    completed.append(event)
-                calls += 1
         else:
             for start, stop, owner in panels(m, width, self.world, True):
                 lo, _ = bounds(m, owner, self.world)
-                b = stop-start
-                payload += m*b
-                shapes.append((b,x.shape[1],m) if direction=='forward' else (m,x.shape[1],b))
                 piece = broadcast(self.ql[:, start-lo:stop-lo] if self.rank == owner else None,
                                   (m, stop-start), owner)
                 if direction == 'forward':
                     middle[start:stop] = piece.T @ x
                 else:
                     middle.addmm_(piece, x[start:stop])
-                calls += 1
             for start, stop, owner in panels(n, width, self.world, True):
                 lo, _ = bounds(n, owner, self.world)
-                b = stop-start
-                payload += m*b
-                shapes.append((m,x.shape[1],b) if direction=='forward' else (m,b,x.shape[1]))
                 if direction == 'forward':
                     piece = broadcast(middle[:, start-lo:stop-lo] if self.rank == owner else None,
                                       (m, stop-start), owner)
@@ -248,22 +230,10 @@ class TPRotation:
                     dist.reduce(piece, dst=owner)
                     if self.rank == owner:
                         out[:, start-lo:stop-lo].copy_(piece)
-                calls += 1
-        if not completed:
-            # The specified final panel orientation needs all contributions/ranks.
-            event = torch.cuda.Event(enable_timing=True)
-            event.record()
-            completed.append(event)
+        # Completion remains required; per-panel timing events/bookkeeping are disabled.
         torch.cuda.current_stream().synchronize()
-        self.metrics = dict(mode='baseline', gemm_calls=calls,
-                            gemm_shapes=shapes,collective_calls=calls,
-                            collective_argument_bytes=payload*x.element_size(),
-                            panel_complete_s=[begin.elapsed_time(e)/1000 for e in completed],
-                            local_intermediate_bytes=middle.numel()*middle.element_size(),
-                            output_bytes=out.numel()*out.element_size(),
-                            scratch_bytes=middle.numel()*middle.element_size()+2*max(m,n)*width*x.element_size(),
-                            retained_panel_scratch_bytes=self.scratch_bytes,
-                            physical_traffic='NOT_MEASURED')
+        self.metrics = dict(mode='baseline', diagnostics='disabled',
+                            retained_panel_scratch_bytes=self.scratch_bytes)
         return out
 
 
@@ -370,7 +340,8 @@ def refresh_qr(b, variance):
         work = power
         new = torch.empty_like(q)
         torch.cuda.synchronize()
-        stats = blocked_qr.householder(work, new, n, rows, cols, 32)
+        width = 64 if _tuned_square(b.shape, b.world, b.grid) else 32
+        stats = blocked_qr.householder(work, new, n, rows, cols, width)
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
         torch.cuda.synchronize()
@@ -475,7 +446,9 @@ class DistributedSOAP(torch.optim.Optimizer):
 
     def _bootstrap(self, p, group):
         shape, axis = self.layouts[p]
-        block = group['block_size'] or (32 if min(shape) >= 128 else 8)
+        block = group['block_size'] or (
+            min(512, min(shape)//4) if _tuned_square(shape, self.world, group['process_grid'])
+            else 32 if min(shape) >= 128 else 8)
         b = TPBootstrap(shape, axis, self.library, self.comm, block,
                         group['process_grid'], torch.float32, solver=1, groups=self._groups,
                         precision=group['precision'])
@@ -531,7 +504,8 @@ class DistributedSOAP(torch.optim.Optimizer):
             for p in group['params']:
                 if p not in gradients:
                     continue
-                g = gradients[p]*coefficient
+                # Division above owns this buffer; clipping must not mutate p.grad.
+                g = gradients[p].mul_(coefficient)
                 state = self.state[p]
                 if self.layouts[p][1] is None:
                     # SOAP precondition_1d=False: ordinary Adam coordinates,
@@ -619,7 +593,9 @@ class DistributedSOAP(torch.optim.Optimizer):
                 state = self.state.get(p)
                 if not state or self.layouts[p][1] is None:
                     continue
-                b = self._bootstrap(p, group)
+                restored_group = (dict(group, block_size=state['block'])
+                                  if group['block_size'] is None else group)
+                b = self._bootstrap(p, restored_group)
                 if state.pop('block') != b.block or tuple(state.pop('grid')) != b.grid:
                     raise ValueError('Checkpoint Gram block/grid mismatch')
                 for target, value in zip(b.grams, state.pop('GG')):

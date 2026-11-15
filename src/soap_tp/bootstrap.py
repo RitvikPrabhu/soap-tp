@@ -272,10 +272,11 @@ class TPBootstrap:
                       "Q_layout": "tp", "shard_dim": shard_dim}
         self.metrics = {}
 
-    def panel(self, g, start, end, group):
+    def panel(self, g, start, end, group, out=None):
         """One native-sharded-axis panel; never the complete gradient."""
         length = self.shape[self.axis]
-        panel = torch.empty((end-start, self.shape[1-self.axis]), dtype=self.dtype, device=g.device)
+        panel = (torch.empty((end-start, self.shape[1-self.axis]), dtype=self.dtype, device=g.device)
+                 if out is None else out)
         for p in range(self.world):
             lo, hi = interval(length, p, self.world)
             a, b = max(start, lo), min(end, hi)
@@ -314,31 +315,44 @@ class TPBootstrap:
                                                   interval(n, p, self.world)[1]],
                                                  dtype=torch.int64, device=g.device)
                                     for p in range(self.world)]
-                self._gram_indices[key] = row_index, send_rows, owned, receive_rows
-            row_index, send_rows, owned, receive_rows = self._gram_indices[key]
+                self._gram_indices[key] = row_index, send_rows, owned, receive_rows, {}, {}
+            row_index, send_rows, owned, receive_rows, workspaces, splits = self._gram_indices[key]
         for j in range(0, n, b):
             with torch.cuda.stream(stream):
                 width = min(b, n-j)
                 owner_column = j//b % grid[1]
                 local_column = j//b//grid[1]*b
                 if side == self.axis:
-                    panel = self.panel(g, j, j+width, group)
+                    if width not in workspaces:
+                        workspaces[width] = (
+                            g.new_empty((width, self.shape[1-self.axis])),
+                            g.new_empty(logical.shape[0]*width),
+                            g.new_empty(len(owned)*width),
+                            g.new_empty((len(owned), width)))
+                    panel, send, receive_storage, completed = workspaces[width]
+                    split_key = (width, owner_column)
+                    if split_key not in splits:
+                        splits[split_key] = (
+                            [send_rows[p//grid[1]].numel()*width
+                             if p % grid[1] == owner_column else 0 for p in range(self.world)],
+                            [r.numel()*width if self.rank % grid[1] == owner_column else 0
+                             for r in receive_rows])
+                    input_splits, output_splits = splits[split_key]
+                    self.panel(g, j, j+width, group, out=panel)
                     partial = logical @ panel.T
                     # Each native row is complete already: route it, do not reduce it again.
-                    parts = [partial.index_select(0, send_rows[p//grid[1]])
-                             if p % grid[1] == owner_column else partial.new_empty((0, width))
-                             for p in range(self.world)]
-                    send = torch.cat(parts).flatten()
-                    input_splits = [part.numel() for part in parts]
-                    output_splits = [r.numel()*width if self.rank % grid[1] == owner_column else 0
-                                     for r in receive_rows]
-                    receive = partial.new_empty(sum(output_splits))
+                    offset = 0
+                    for p, size in enumerate(input_splits):
+                        if size:
+                            torch.index_select(partial, 0, send_rows[p//grid[1]],
+                                               out=send[offset:offset+size].view(-1, width))
+                        offset += size
+                    receive = receive_storage[:sum(output_splits)]
                     request = dist.all_to_all_single(receive, send, output_splits, input_splits,
                                                      group=group, async_op=True)
                     request.wait()
                     self.metrics["gram_output_payload_bytes"][side] += send.numel()*send.element_size()
                     if self.rank % grid[1] == owner_column:
-                        completed = partial.new_empty((len(owned), width))
                         offset = 0
                         for positions, size in zip(receive_rows, output_splits):
                             completed[positions] = receive[offset:offset+size].view(-1, width)
@@ -348,13 +362,17 @@ class TPBootstrap:
                             fp32.ema_(tile, completed, beta, complement)
                         else:
                             tile.mul_(beta).add_(completed, alpha=complement)
-                        del completed
-                    del panel, partial, parts, send, receive
+                    # Consumer kernels and the next use share this side's stream;
+                    # request.wait() retains the collective-to-consumer dependency.
+                    del partial
                 else:
                     # Every rank contributes its contracted-axis shard to each BC row owner.
+                    if width not in workspaces:
+                        workspaces[width] = [g.new_empty((rr.numel(), width)) for rr in row_index]
                     partial = logical @ logical[j:j+width].T
                     for process_row, rr in enumerate(row_index):
-                        packet = partial.index_select(0, rr)
+                        packet = workspaces[width][process_row]
+                        torch.index_select(partial, 0, rr, out=packet)
                         owner = process_row*grid[1]+owner_column
                         request = dist.reduce(packet, dst=owner, group=group, async_op=True)
                         request.wait()

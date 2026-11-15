@@ -25,7 +25,7 @@ if os.environ.get('SOAP_BLOCKED_PANEL_LIBRARY'):
 
 
 @torch.no_grad()
-def factor_panel(panel):
+def factor_panel(panel, packed=None, tau=None):
     if panel.dtype != torch.float32:
         raise ValueError('Panel QR requires FP32')
     if panel.device.type == 'cpu':
@@ -33,11 +33,16 @@ def factor_panel(panel):
     if panel_library is None:
         raise RuntimeError('SOAP_BLOCKED_PANEL_LIBRARY is required for GPU blocked QR')
     m, width = panel.shape
-    packed = torch.empty((width, m), device=panel.device, dtype=panel.dtype).T
+    if packed is None:
+        packed = torch.empty((width, m), device=panel.device, dtype=panel.dtype).T
+    if (packed.shape != panel.shape or packed.dtype != panel.dtype or packed.device != panel.device
+            or packed.stride() != (1, m)):
+        raise ValueError('Panel QR requires matching owned column-major storage')
     packed.copy_(panel)
-    if packed.stride() != (1, m):
-        raise RuntimeError('Panel QR requires owned column-major storage')
-    tau = panel.new_empty(width)
+    if tau is None:
+        tau = panel.new_empty(width)
+    if tau.shape != (width,) or tau.dtype != panel.dtype or tau.device != panel.device or tau.stride() != (1,):
+        raise ValueError('Panel QR requires matching contiguous tau storage')
     status = panel_library.soap_blocked_panel_qr(packed.data_ptr(), tau.data_ptr(),
              m, width, m, torch.cuda.current_stream(panel.device).cuda_stream)
     if status:
@@ -63,6 +68,9 @@ def householder(a, q, n, rows, cols, block=32):
     q.copy_((rr[:, None] == cc[None, :]).to(a.dtype))
     # Even small cases never replicate a full n-by-n input or basis.
     block = min(block, max(1, n//2))
+    panel_storage = a.new_empty(n*block)
+    packed_storage = a.new_empty(n*block) if a.is_cuda else None
+    tau_storage = a.new_empty(block) if a.is_cuda else None
     rlo, rhi = (rows[0], rows[-1]+1) if rows else (0, 0)
     clo, chi = (cols[0], cols[-1]+1) if cols else (0, 0)
     stats = dict(backend='blocked_tp', active_suffix=True, panels=0, all_reduce_calls=0,
@@ -77,15 +85,19 @@ def householder(a, q, n, rows, cols, block=32):
         width = stop-start
         local_active = min(max(start-rlo, 0), len(rows))
         panel_lo, panel_hi = max(clo, start), min(chi, stop)
-        panel = a.new_zeros((n-start, width))
+        panel = panel_storage[:(n-start)*width].view(n-start, width)
+        panel.zero_()  # Unowned entries must remain zero for the panel reduction.
         if row_tp:
             panel[max(rlo-start, 0):max(rhi-start, 0)] = a[local_active:, start:stop]
         elif panel_lo < panel_hi:
             panel[:, panel_lo-start:panel_hi-start] = a[start:, panel_lo-clo:panel_hi-clo]
         reduce(panel)
         # Every rank factors the identical bounded panel; no scalar MPI/RCCL loop.
-        packed, tau = factor_panel(panel)
-        v = torch.tril(packed, diagonal=-1)
+        packed = packed_storage[:panel.numel()].view(width, n-start).T if a.is_cuda else None
+        tau = tau_storage[:width] if a.is_cuda else None
+        packed, tau = factor_panel(panel, packed, tau)
+        # The collected panel is dead after packing; reuse its row-major storage for V.
+        v = torch.tril(packed, diagonal=-1, out=panel)
         diagonal = torch.arange(width, device=a.device)
         v[diagonal, diagonal] = 1
         # H0 ... Hb-1 = I - V T V.T, including tau=0 identity reflectors.
@@ -116,7 +128,8 @@ def householder(a, q, n, rows, cols, block=32):
             trailing.addmm_(vr, t.T @ dots, beta=1, alpha=-1)
             stats['gemm_calls'] += 3
         # Store R in the original native panel; finished rows stay unchanged.
-        rpanel = torch.triu(packed)
+        # V has already copied the reflectors, so packed's lower triangle is dead.
+        rpanel = packed.triu_()
         if row_tp:
             a[local_active:, start:stop] = rpanel[max(rlo-start, 0):max(rhi-start, 0)]
         elif panel_lo < panel_hi:
