@@ -315,3 +315,47 @@ def test_typed_coefficients_keep_integer_exponents_and_avoid_float_transport():
         with pytest.raises(ValueError):
             fp32.scalar(1e-50,torch.zeros(1),positive=True)
     assert not torch.cuda.is_initialized()
+
+
+def _empty_tp_refresh(rank, rendezvous):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from soap_tp import soap
+
+    torch.set_num_threads(1)
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=8,
+                            timeout=timedelta(seconds=60))
+    try:
+        for axis in (0, 1):
+            shape = (4, 17)
+            b = SimpleNamespace(dtype=torch.float32, grid=(2, 4), rank=rank,
+                                world=8, block=1, axis=axis, shape=shape,
+                                grams=[], state={'Q': []})
+            expected = []
+            for n in shape:
+                rows, cols = bootstrap.indices(n, 1, (2, 4), rank)
+                gram = torch.diag(torch.arange(n, 0, -1, dtype=torch.float32))
+                b.grams.append(gram[list(rows)][:, list(cols)].contiguous())
+                lo, hi = bootstrap.interval(n, rank, 8)
+                basis = torch.eye(n)[lo:hi] if axis == 0 else torch.eye(n)[:, lo:hi]
+                expected.append(basis)
+                b.state['Q'].append(basis.clone())
+            lo, hi = bootstrap.interval(shape[axis], rank, 8)
+            variance = torch.arange(68, dtype=torch.float32).reshape(shape)
+            variance = (variance[lo:hi] if axis == 0 else variance[:, lo:hi]).contiguous()
+            before = variance.clone()
+            # CPU QR exercises the distributed refresh contract, not GPU ELPA.
+            with patch('torch.cuda.synchronize'):
+                result = soap.refresh_qr(b, variance)
+            torch.testing.assert_close(result, before, rtol=0, atol=0)
+            for actual, reference in zip(b.state['Q'], expected):
+                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_refresh_with_empty_tp_ownership(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_empty_tp_refresh, args=(f'file://{tmp_path}/gloo',), nprocs=8, join=True)

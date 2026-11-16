@@ -16,10 +16,7 @@ from . import blocked_qr, fp32
 
 def _tuned_blocks(shape, world, grid):
     return (world == 8 and (grid is None or tuple(grid) == (2, 4))
-            and len(shape) == 2
-            and ((shape[0] == shape[1] and 1024 <= shape[0] <= 16384)
-                 or (shape[0] != shape[1] and 8192 <= min(shape) and max(shape) <= 32768
-                     and max(shape) <= 4*min(shape))))
+            and len(shape) == 2)
 
 
 @torch.no_grad()
@@ -333,7 +330,7 @@ def refresh_qr(b, variance):
         rows, cols = tp_indices(b, n)
         power = owner_product(b, gram, q, n, bc_left=True)
         estimate = q.new_zeros(n)
-        estimate[torch.tensor(cols, device=q.device)] = (q*power).sum(0)
+        estimate[torch.tensor(cols, device=q.device, dtype=torch.long)] = (q*power).sum(0)
         dist.all_reduce(estimate)
         order = torch.argsort(estimate, descending=True, stable=True)
         power = permute_state(b, power, order, 1)
