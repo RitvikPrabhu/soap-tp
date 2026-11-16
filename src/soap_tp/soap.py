@@ -14,10 +14,12 @@ from .bootstrap import TPBootstrap, indices, interval
 from . import blocked_qr, fp32
 
 
-def _tuned_square(shape, world, grid):
+def _tuned_blocks(shape, world, grid):
     return (world == 8 and (grid is None or tuple(grid) == (2, 4))
-            and len(shape) == 2 and shape[0] == shape[1]
-            and 1024 <= shape[0] <= 16384)
+            and len(shape) == 2
+            and ((shape[0] == shape[1] and 1024 <= shape[0] <= 16384)
+                 or (shape[0] != shape[1] and 8192 <= min(shape) and max(shape) <= 32768
+                     and max(shape) <= 4*min(shape))))
 
 
 @torch.no_grad()
@@ -340,7 +342,7 @@ def refresh_qr(b, variance):
         work = power
         new = torch.empty_like(q)
         torch.cuda.synchronize()
-        width = 64 if _tuned_square(b.shape, b.world, b.grid) else 32
+        width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
         stats = blocked_qr.householder(work, new, n, rows, cols, width)
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
@@ -447,7 +449,7 @@ class DistributedSOAP(torch.optim.Optimizer):
     def _bootstrap(self, p, group):
         shape, axis = self.layouts[p]
         block = group['block_size'] or (
-            min(512, min(shape)//4) if _tuned_square(shape, self.world, group['process_grid'])
+            min(512, min(shape)//4) if _tuned_blocks(shape, self.world, group['process_grid'])
             else 32 if min(shape) >= 128 else 8)
         b = TPBootstrap(shape, axis, self.library, self.comm, block,
                         group['process_grid'], torch.float32, solver=1, groups=self._groups,
