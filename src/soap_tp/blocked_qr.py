@@ -73,13 +73,8 @@ def householder(a, q, n, rows, cols, block=32):
     tau_storage = a.new_empty(block) if a.is_cuda else None
     rlo, rhi = (rows[0], rows[-1]+1) if rows else (0, 0)
     clo, chi = (cols[0], cols[-1]+1) if cols else (0, 0)
-    stats = dict(backend='blocked_tp', active_suffix=True, panels=0, all_reduce_calls=0,
-                 collective_tensor_bytes=0, gemm_calls=0, block=block,
+    stats = dict(backend='blocked_tp', panels=(n+block-1)//block, block=block,
                  panel_backend=panel_identity if a.is_cuda else dict(backend='cpu_torch_geqrf_development'))
-    def reduce(value):
-        dist.all_reduce(value)
-        stats['all_reduce_calls'] += 1
-        stats['collective_tensor_bytes'] += value.numel()*value.element_size()
     for start in range(0, n, block):
         stop = min(n, start+block)
         width = stop-start
@@ -91,7 +86,7 @@ def householder(a, q, n, rows, cols, block=32):
             panel[max(rlo-start, 0):max(rhi-start, 0)] = a[local_active:, start:stop]
         elif panel_lo < panel_hi:
             panel[:, panel_lo-start:panel_hi-start] = a[start:, panel_lo-clo:panel_hi-clo]
-        reduce(panel)
+        dist.all_reduce(panel)
         # Every rank factors the identical bounded panel; no scalar MPI/RCCL loop.
         packed = packed_storage[:panel.numel()].view(width, n-start).T if a.is_cuda else None
         tau = tau_storage[:width] if a.is_cuda else None
@@ -102,7 +97,6 @@ def householder(a, q, n, rows, cols, block=32):
         v[diagonal, diagonal] = 1
         # H0 ... Hb-1 = I - V T V.T, including tau=0 identity reflectors.
         inner = v.T @ v
-        stats['gemm_calls'] += 1
         if a.is_cuda:
             if (width > 64 or inner.shape != (width, width) or tau.shape != (width,) or
                     inner.stride() != (width, 1) or tau.stride() != (1,) or tau.dtype != torch.float32):
@@ -124,9 +118,8 @@ def householder(a, q, n, rows, cols, block=32):
             trailing = a[local_active:, stop:] if row_tp else a[start:, first:]
             dots = vr.T @ trailing
             if row_tp:
-                reduce(dots)
+                dist.all_reduce(dots)
             trailing.addmm_(vr, t.T @ dots, beta=1, alpha=-1)
-            stats['gemm_calls'] += 3
         # Store R in the original native panel; finished rows stay unchanged.
         # V has already copied the reflectors, so packed's lower triangle is dead.
         rpanel = packed.triu_()
@@ -140,14 +133,11 @@ def householder(a, q, n, rows, cols, block=32):
         q_active = q[:, start:] if row_tp else q[:, local_col:]
         dots = q_active @ vc
         if col_tp:
-            reduce(dots)
+            dist.all_reduce(dots)
         q_active.addmm_(dots @ t, vc.T, beta=1, alpha=-1)
-        stats['gemm_calls'] += 3
-        stats['panels'] += 1
     if a.is_cuda:
         stats['panel_calls'] = panel_library.soap_blocked_panel_qr_calls()-panel_calls
         stats['compact_t_calls'] = panel_library.soap_blocked_compact_t_calls()-t_calls
         if stats['panel_calls'] != stats['panels'] or stats['compact_t_calls'] != stats['panels']:
             raise RuntimeError('Blocked panel/T dispatch count mismatch')
-    stats['panel_kernel_launches_source'] = 2*n-stats['panels']
     return stats

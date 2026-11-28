@@ -6,13 +6,22 @@ The current stream owns returned storage; bootstrap waits for both deliveries.
 import ctypes as C
 import math
 from pathlib import Path
-import time
 
 import torch
 import torch.distributed as dist
 
-from soap_tp.ops._utils import allocate_2d_block_cyclic, block_cyclic_indices
+from functools import lru_cache
+
 from . import fp32
+
+
+@lru_cache(maxsize=None)
+def block_cyclic_indices(n, block, process, count):
+    """Ascending global indices owned by one row/column of the process grid."""
+    if n < 0 or block < 1 or count < 1 or not 0 <= process < count:
+        raise ValueError('Require nonnegative size, positive block/count and a valid process')
+    return tuple(i for start in range(process*block, n, count*block)
+                 for i in range(start, min(start+block, n)))
 
 
 def interval(n, rank, world):
@@ -20,7 +29,13 @@ def interval(n, rank, world):
 
 
 def allocate(n, block, grid, dtype):
-    return allocate_2d_block_cyclic((n, n), block, grid, dtype=dtype, device="cuda")
+    if not dist.is_initialized():
+        raise RuntimeError('Initialize Torch WORLD before allocating Gram tiles')
+    if len(grid) != 2 or min(grid) < 1 or math.prod(grid) != dist.get_world_size():
+        raise ValueError('Process grid must match Torch WORLD')
+    rows, cols = indices(n, block, grid, dist.get_rank())
+    # ELPA owns column-major local tiles with a nonzero leading dimension.
+    return torch.zeros((max(1, len(cols)), max(1, len(rows))), dtype=dtype, device='cuda').T
 
 
 def indices(n, block, grid, rank):
@@ -136,9 +151,6 @@ class ELPA:
         self.precision = precision
         self.path = str(Path(library).resolve())
         self.lib = C.CDLL(self.path, mode=C.RTLD_GLOBAL)
-        self.mapping = [line for line in Path('/proc/self/maps').read_text().splitlines() if self.path in line]
-        if not self.mapping:
-            raise RuntimeError(f"ELPA library not mapped: {self.path}")
         signatures = {
             "elpa_init": (C.c_int, [C.c_int]),
             "elpa_allocate": (C.c_void_p, [C.POINTER(C.c_int)]),
@@ -212,18 +224,12 @@ class ELPA:
             values = torch.empty(n, dtype=work.dtype, device=work.device)
             torch.cuda.current_stream().synchronize()
             precision = "float" if work.dtype == torch.float32 else "double"
-            native_start = time.perf_counter()
             getattr(self.lib, "elpa_eigenvectors_"+precision)(
                 handle, work.data_ptr(), values.data_ptr(), q.data_ptr(), C.byref(error))
             self.check(error.value, "elpa_eigenvectors_"+precision)
             torch.cuda.synchronize()
-            options.update(native_call_s=time.perf_counter()-native_start,
-                           input_pointer=work.data_ptr(), output_pointer=q.data_ptr(),
-                           eigenvalue_pointer=values.data_ptr(), local_shape=list(work.shape),
-                           local_strides=list(work.stride()), precision=str(work.dtype),
-                           entry_point='elpa_eigenvectors_'+precision,
-                           output_precision=str(q.dtype), eigenvalue_precision=str(values.dtype),
-                           library=self.path, library_mapping=self.mapping)
+            options.update(precision=str(work.dtype), entry_point='elpa_eigenvectors_'+precision,
+                           output_precision=str(q.dtype), eigenvalue_precision=str(values.dtype))
             if timings and comm.rank == 0:
                 name = "single" if work.dtype == torch.float32 else "double"
                 self.lib.elpa_print_times(handle, f"elpa_solve_evp_real_{self.algorithm}stage_{name}".encode())
@@ -270,7 +276,6 @@ class TPBootstrap:
         self.grams = [allocate(n, block, grid, dtype) for n in shape]
         self.state = {"GG": self.grams, "Q": None, "step": 0, "ready": False,
                       "Q_layout": "tp", "shard_dim": shard_dim}
-        self.metrics = {}
 
     def panel(self, g, start, end, group, out=None):
         """One native-sharded-axis panel; never the complete gradient."""
@@ -287,7 +292,6 @@ class TPBootstrap:
                 native = g if self.axis == 0 else g.T
                 piece.copy_(native[a-lo:b-lo])
             dist.broadcast(piece, src=p, group=group)
-            self.metrics["panel_payload_bytes"] += piece.numel()*piece.element_size()
         return panel
 
     def gram_tiles(self, g, side, beta):
@@ -351,7 +355,6 @@ class TPBootstrap:
                     request = dist.all_to_all_single(receive, send, output_splits, input_splits,
                                                      group=group, async_op=True)
                     request.wait()
-                    self.metrics["gram_output_payload_bytes"][side] += send.numel()*send.element_size()
                     if self.rank % grid[1] == owner_column:
                         offset = 0
                         for positions, size in zip(receive_rows, output_splits):
@@ -376,7 +379,6 @@ class TPBootstrap:
                         owner = process_row*grid[1]+owner_column
                         request = dist.reduce(packet, dst=owner, group=group, async_op=True)
                         request.wait()
-                        self.metrics["gram_output_payload_bytes"][side] += packet.numel()*packet.element_size()
                         if self.rank == owner:
                             tile = target[:, local_column:local_column+width]
                             if self.dtype == torch.float32:
@@ -404,18 +406,11 @@ class TPBootstrap:
             raise ValueError('Require 0 <= Gram EMA beta < 1')
         if not torch.isfinite(g).all():
             raise ValueError("Finite input required")
-        self.metrics = {"panel_payload_bytes": 0, "gram_output_payload_bytes": [0, 0]}
         ready = torch.cuda.Event()
         ready.record()
         for stream in self.streams:
             stream.wait_event(ready)
-        starts, stops = [torch.cuda.Event(enable_timing=True) for _ in range(2)], [torch.cuda.Event(enable_timing=True) for _ in range(2)]
-        def branch(side):
-            starts[side].record(self.streams[side])
-            yield from self.gram_tiles(g, side, beta)
-            stops[side].record(self.streams[side])
-        jobs = [branch(side) for side in range(2)]
-        begin = time.perf_counter()
+        jobs = [self.gram_tiles(g, side, beta) for side in range(2)]
         if pipeline:
             while jobs:
                 jobs = [job for job in jobs if next(job, False) is not False]
@@ -424,10 +419,9 @@ class TPBootstrap:
                 for _ in job:
                     pass
                 self.streams[side].synchronize()
-        for side in range(2):
-            stops[side].synchronize()
-        self.metrics.update(gram_wall_s=time.perf_counter()-begin,
-                            gram_stream_s=[a.elapsed_time(z)/1000 for a, z in zip(starts, stops)])
+        # Both Gram streams must complete before the caller consumes their tiles.
+        for stream in self.streams:
+            stream.synchronize()
         # Check collectively so no peer enters ELPA while another raises.
         finite = torch.tensor(int(all(torch.isfinite(s).all() for s in self.grams)), device=g.device)
         dist.all_reduce(finite, op=dist.ReduceOp.MIN)
@@ -547,8 +541,7 @@ class TPBootstrap:
         return output
 
     def finish_basis(self, s, q, values, n, exponent):
-        # Native eigenvalues are overwritten by Rayleigh estimates below.
-        # values = -scale_power_two(values, torch.tensor(-exponent, device=values.device))
+        # Use Rayleigh estimates instead of the overwritten native eigenvalues.
         aq = self.product(s, q, n)
         # Raw bootstrap eigenpair validation is intentionally disabled.
         # AQ remains necessary for Rayleigh refinement.
@@ -567,19 +560,16 @@ class TPBootstrap:
         return q, values, dict(raw=None, final=None, validation='disabled', exponent=exponent)
 
     def eigenbasis(self, s, n, native_timings=False):
-        start = time.perf_counter()
         work, exponent = self.normalized_input(s)
         q, values, options = self.solver.solve(work, n, self.block, self.grid, self.comm, native_timings)
         del work
         q, values, report = self.finish_basis(s, q, values, n, exponent)
-        report.update(native_options=options, input_exponent=exponent, precision=self.precision,
-                      eigh_s=time.perf_counter()-start)
+        report.update(native_options=options, input_exponent=exponent, precision=self.precision)
         return q, values, report
 
     def run(self, gradient, beta=.95):
         if self.state["ready"]:
             raise RuntimeError("Bootstrap is single-use; recurring SOAP is outside this component")
-        start = time.perf_counter()
         self.form_grams(gradient, beta)
         outputs, diagnostics, values = [], [], []
         deliveries = []
@@ -591,18 +581,16 @@ class TPBootstrap:
             ready.record()
             self.delivery_stream.wait_event(ready)
             with torch.cuda.stream(self.delivery_stream):
-                begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                begin.record()
                 outputs.append(self.deliver(q, n, wait=False))
+                end = torch.cuda.Event()
                 end.record()
                 q.record_stream(self.delivery_stream)
-            deliveries.append((begin, end))
+            deliveries.append(end)
             del q
-        for begin, end in deliveries:
+        for end in deliveries:
             end.synchronize()
         self.state.update(Q=outputs, eigenvalues=values, ready=True)
-        self.metrics.update(total_s=time.perf_counter()-start, eigenpairs=diagnostics,
-                            delivery_s=[a.elapsed_time(z)/1000 for a, z in deliveries])
+        self.last_bootstrap = diagnostics
         return self.state
 
     def close(self):

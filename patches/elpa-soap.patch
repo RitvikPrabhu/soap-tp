@@ -1,0 +1,190 @@
+--- a/src/GPU/ROCm/rocsolverFunctions_template.h
++++ b/src/GPU/ROCm/rocsolverFunctions_template.h
+@@ -50,6 +50,10 @@
+ //
+ // This file was written by P. Karpov, MPCDF
+ 
++#ifndef WITH_AMD_HIPSOLVER_API
++#include "elpa_stedc_normalize.h"
++#endif
++
+ extern "C" {
+ 
+ #ifdef WITH_AMD_HIPSOLVER_API
+@@ -717,10 +721,10 @@
+ #else
+ SOLVER_status status;
+ 
+-if      (dataType=='D') status = rocsolver_dstedc(gpusolverHandle, rocblas_evect_tridiagonal, n,
++if      (dataType=='D') status = normalized_stedc(rocsolver_dstedc, gpusolverHandle, n,
+                                                   (double *) d_dev, (double *) e_dev, (double *) q_dev,
+                                                   ldq, (int *) info_dev);
+-else if (dataType=='S') status = rocsolver_sstedc(gpusolverHandle, rocblas_evect_tridiagonal, n,
++else if (dataType=='S') status = normalized_stedc(rocsolver_sstedc, gpusolverHandle, n,
+                                                   (float  *) d_dev, (float  *) e_dev, (float  *) q_dev,
+                                                   ldq, (int *) info_dev);
+ 
+--- a/src/elpa1/GPU/trans_ev_gpu.h
++++ b/src/elpa1/GPU/trans_ev_gpu.h
+@@ -148,6 +148,10 @@
+     int shift_hvm = ld_hvm*(ic-ics+nstor);
+ 
+     if (elpaDeviceEqualBool(tau_dev[ic-1], Zero)) {
++      // Inactive reflectors must erase a slot reused by an earlier block.
++      for (int i=i0; i < ld_hvm; i+=blockDim.x) {
++        hvm_dev[i + shift_hvm] = Zero;
++      }
+       continue;
+     }
+ 
+@@ -241,4 +245,4 @@
+   else if (dataType=='S') gpu_set_tmat_diag_from_tau<float> ((float  *) tmat_dev, (float  *) tau_dev, max_stored_rows, nstor, tau_offset, SM_count, debug, my_stream);
+   else if (dataType=='Z') gpu_set_tmat_diag_from_tau<gpuDoubleComplex>((gpuDoubleComplex *) tmat_dev, (gpuDoubleComplex *) tau_dev, max_stored_rows, nstor, tau_offset, SM_count, debug, my_stream);
+   else if (dataType=='C') gpu_set_tmat_diag_from_tau<gpuFloatComplex> ((gpuFloatComplex  *) tmat_dev, (gpuFloatComplex  *) tau_dev, max_stored_rows, nstor, tau_offset, SM_count, debug, my_stream);
+-}
+\ No newline at end of file
++}
+--- a/src/elpa1/trans_ev_template.F90
++++ b/src/elpa1/trans_ev_template.F90
+@@ -989,6 +989,9 @@
+     successGPU = gpu_free(tmp_dev)
+     check_dealloc_gpu("trans_ev", successGPU)
+ 
++    successGPU = gpu_free(hvb_dev)
++    check_dealloc_gpu("trans_ev", successGPU)
++
+     successGPU = gpu_free(hvm_dev)
+     check_dealloc_gpu("trans_ev", successGPU)
+ 
+--- a/src/elpa1/tridiag_template.F90
++++ b/src/elpa1/tridiag_template.F90
+@@ -200,6 +200,9 @@
+ #endif
+ 
+   real(kind=rk)                                 :: vnorm2
++#if REALCASE == 1 && SINGLE_PRECISION == 1
++  real(kind=rk)                                 :: hh_scale, hh_magnitude
++#endif
+   MATH_DATATYPE(kind=rck)                       :: vav, x, aux1(2), vrl, xf, conjg_tau, dot_prod
+   MATH_DATATYPE(kind=rck), allocatable          :: aux(:)
+ 
+@@ -881,6 +884,40 @@
+         vrl    = aux1(2)
+       endif ! useCCL
+ 
++#if REALCASE == 1 && SINGLE_PRECISION == 1
++      hh_scale = 1.0_rk
++      if (useGPU .and. .not. useCCL) then
++        hh_magnitude = max(abs(vrl), sqrt(vnorm2))
++        ! Recompute tiny squared norms before subnormal rounding corrupts the reflector.
++        if (vnorm2 > 0.0_rk .and. hh_magnitude < sqrt(sqrt(tiny(1.0_rk)))) then
++          hh_scale = scale(1.0_rk, -exponent(hh_magnitude))
++          call gpublas_PRECISION_SCAL(gpuHandle, l_rows, hh_scale, v_row_dev, 1)
++#ifdef WITH_GPU_STREAMS
++          successGPU = gpu_memset_async(aux1_dev, 0, 2*size_of_datatype, my_stream)
++#else
++          successGPU = gpu_memset(aux1_dev, 0, 2*size_of_datatype)
++#endif
++          check_memcpy_gpu("tridiag: reset scaled norm", successGPU)
++          call gpu_dot_product_and_assign(PRECISION_CHAR, v_row_dev, l_rows, isOurProcessRow, &
++                                          aux1_dev, wantDebug, SM_count, my_stream)
++#ifdef WITH_GPU_STREAMS
++          successGPU = gpu_memcpy_async(int(loc(aux1),kind=c_intptr_t), aux1_dev, &
++                                       2*size_of_datatype, gpuMemcpyDeviceToHost, my_stream)
++          successGPU = gpu_stream_synchronize(my_stream)
++#else
++          successGPU = gpu_memcpy(int(loc(aux1),kind=c_intptr_t), aux1_dev, &
++                                 2*size_of_datatype, gpuMemcpyDeviceToHost)
++#endif
++          check_memcpy_gpu("tridiag: scaled norm", successGPU)
++#ifdef WITH_MPI
++          call mpi_allreduce(MPI_IN_PLACE, aux1, 2_MPI_KIND, MPI_MATH_DATATYPE_PRECISION, &
++                             MPI_SUM, int(mpi_comm_rows,kind=MPI_KIND), mpierr)
++#endif
++          vnorm2 = aux1(1)
++          vrl = aux1(2)
++        endif
++      endif
++#endif
+ 
+       ! Householder transformation
+       if (useCCL) then
+@@ -902,6 +939,9 @@
+                           &_&
+                           &PRECISION&
+                           (obj, vrl, vnorm2, xf, tau(istep), wantDebug)
++#if REALCASE == 1 && SINGLE_PRECISION == 1
++        vrl = vrl / hh_scale
++#endif
+         NVTX_RANGE_POP("hh_transform")
+       endif ! useCCL
+       
+--- a/src/solve_tridi/merge_systems_template.F90
++++ b/src/solve_tridi/merge_systems_template.F90
+@@ -536,7 +536,8 @@
+       zmax = maxval(abs(z))
+       dmax = maxval(abs(d))
+       EPS = PRECISION_LAMCH( 'E' ) ! return epsilon
+-      TOL = 8.0_rk*EPS*MAX(dmax,zmax)
++      ! Match LAPACK LAED8: z is dimensionless; deflation must scale with d.
++      TOL = 8.0_rk*EPS*dmax
+ 
+       ! If the rank-1 modifier is small enough, no more needs to be done
+       ! except to reorganize D and Q
+@@ -2091,4 +2092,4 @@
+ 
+       return
+ 
+-    end
+\ No newline at end of file
++    end
+--- /dev/null
++++ b/src/GPU/ROCm/elpa_stedc_normalize.h
+@@ -0,0 +1,47 @@
++#pragma once
++#include <hip/hip_runtime.h>
++#include <rocsolver/rocsolver.h>
++#include <cmath>
++#include <cstdlib>
++
++// One distributed solver leaf, not a complete global matrix. Only D/E are scaled.
++template <typename T>
++__global__ void normalize_tridiagonal(T *d, T *e, int n, int *exponent) {
++    __shared__ T maxima[256];
++    int t = threadIdx.x;
++    T maximum = 0;
++    for (int i=t; i<n; i+=256) maximum = fmax(maximum, fabs(d[i]));
++    for (int i=t; i<n-1; i+=256) maximum = fmax(maximum, fabs(e[i]));
++    maxima[t] = maximum;
++    __syncthreads();
++    for (int step=128; step>0; step/=2) {
++        if (t<step) maxima[t] = fmax(maxima[t], maxima[t+step]);
++        __syncthreads();
++    }
++    int power = 0;
++    frexp(maxima[0], &power);
++    if (t==0) *exponent = power;
++    for (int i=t; i<n; i+=256) d[i] = ldexp(d[i], -power);
++    for (int i=t; i<n-1; i+=256) e[i] = ldexp(e[i], -power);
++}
++
++template <typename T>
++__global__ void restore_tridiagonal(T *d, T *e, int n, const int *exponent) {
++    for (int i=threadIdx.x; i<n; i+=256) d[i] = ldexp(d[i], *exponent);
++    for (int i=threadIdx.x; i<n-1; i+=256) e[i] = ldexp(e[i], *exponent);
++}
++
++template <typename T, typename Solver>
++rocblas_status normalized_stedc(Solver solver, rocblas_handle handle, int n,
++                               T *d, T *e, T *q, int ldq, int *info) {
++    hipStream_t stream;
++    if (rocblas_get_stream(handle, &stream) != rocblas_status_success) std::abort();
++    int *exponent;
++    if (hipMalloc(&exponent, sizeof(int)) != hipSuccess) std::abort();
++    normalize_tridiagonal<<<1,256,0,stream>>>(d, e, n, exponent);
++    if (hipGetLastError() != hipSuccess) std::abort();
++    auto status = solver(handle, rocblas_evect_tridiagonal, n, d, e, q, ldq, info);
++    restore_tridiagonal<<<1,256,0,stream>>>(d, e, n, exponent);
++    if (hipGetLastError() != hipSuccess || hipFree(exponent) != hipSuccess) std::abort();
++    return status;
++}

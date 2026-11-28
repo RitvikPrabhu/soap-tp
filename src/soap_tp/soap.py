@@ -5,8 +5,6 @@ unscaling/clipping and rank-local checkpoints. FP32 weights/gradients/bases only
 Torch WORLD must match the MPI communicator. No tensor is globally gathered.
 """
 import math
-import time
-
 import torch
 import torch.distributed as dist
 
@@ -32,8 +30,6 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
     Every return preserves the qualified baseline's completed-state boundary.
     ``boundaries`` exposes existing local intermediates for numerical replay.
     A zero refresh_interval is for fixed-basis experiments, not normal SOAP.
-    ``state['times']`` contains host wall intervals, not exclusive GPU times;
-    enqueue-only stages can complete during subsequent rotation intervals.
     """
     if param.dtype != torch.float32 or bootstrap.dtype != torch.float32:
         raise ValueError('Full SOAP requires FP32 master weights and bases')
@@ -43,7 +39,7 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
         raise ValueError('Refresh interval must be nonnegative')
     if not state:
         state.update(step=0, M=torch.zeros_like(param), V=torch.zeros_like(param),
-                     rotation=None, done=torch.cuda.Event(), times={})
+                     rotation=None, done=torch.cuda.Event())
     coefficients = fp32.coefficients(state, param, lr, betas, eps, weight_decay)
     g = gradient.to(param.dtype)
     if state['rotation'] is None:
@@ -59,12 +55,8 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
         state['done'].synchronize()
         return None
 
-    times = state['times'] = {}
-    start = time.perf_counter()
     # Z = Q_L.T G Q_R, using delivered TP bases and bounded owner panels.
     z = rotate(state['rotation'], g, 'forward', param.dtype)
-    times['forward'] = time.perf_counter()-start
-    start = time.perf_counter()
     state['step'] += 1
     step = state['step']
     fp32.ema_(state['M'], z, coefficients['beta1'], coefficients['complement1'])
@@ -75,40 +67,25 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
     denominator.add_(coefficients['eps'])
     c = state['M'] / denominator
     step_size = fp32.step_size(coefficients, step, correct_bias)
-    # Timing-only wait disabled; the next rotation consumes C on the same stream.
-    # torch.cuda.current_stream().synchronize()
-    times['local_adam_enqueue'] = time.perf_counter()-start
-    start = time.perf_counter()
     # W <- W - eta Q_L C Q_R.T, THEN reference post-update weight decay.
     u = rotate(state['rotation'], c, 'reverse', param.dtype)
     param.addcmul_(u, -step_size, value=1)
     predecay_weight = param.detach().clone() if boundaries else None
     if weight_decay > 0:
         param.addcmul_(param, coefficients['decay'], value=1)
-    # Timing-only wait disabled; weight mutations retain same-stream ordering.
-    # torch.cuda.current_stream().synchronize()
-    times['reverse_and_weights_host'] = time.perf_counter()-start
 
     # Preserve finite-precision recurrence: even ordinary steps round-trip M.
     # First leave OLD coordinates, update Grams, optionally refresh, then enter
     # NEW coordinates. V is permuted by the stable Rayleigh-key order, not rotated.
-    start = time.perf_counter()
     moment_after_adam = state['M']
     native_m = rotate(state['rotation'], state['M'], 'reverse', param.dtype)
-    times['moment_reverse_host'] = time.perf_counter()-start
-    start = time.perf_counter()
     bootstrap.form_grams(g, beta=shampoo_beta)
-    times['gram_ema'] = time.perf_counter()-start
-    start = time.perf_counter()
     if refresh_interval and step % refresh_interval == 0:
         state['V'] = refresh_qr(bootstrap, state['V'])
         state['rotation'] = TPRotation(*bootstrap.state['Q'], bootstrap.shape, bootstrap.axis, rotation_width)
-        times['refresh'] = time.perf_counter()-start
-        start = time.perf_counter()
     state['M'] = rotate(state['rotation'], native_m, 'forward', param.dtype)
     state['done'].record()
     state['done'].synchronize()
-    times['moment_forward'] = time.perf_counter()-start
     if boundaries:
         return dict(Z=z, M_adam=moment_after_adam, V=state['V'], C=c, U=u,
                     M_native=native_m, M=state['M'], W=param, step_size=step_size,
@@ -118,22 +95,16 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
 
 def rotate(rotation, value, direction, dtype):
     """Baseline completes FP32 output; other output/conversion waits are retained."""
-    result = rotation.rotate(value.to(dtype), direction, mode='baseline')
-    # Duplicate same-dtype FP32 wait disabled: _baseline already synchronized.
-    # torch.cuda.current_stream().synchronize()
+    result = rotation.rotate(value.to(dtype), direction)
     if dtype != torch.float32 or value.dtype != dtype or result.dtype != dtype:
         result = result.to(dtype)
         torch.cuda.current_stream().synchronize()
     return result
 
 
-def bounds(n, rank, world):
-    return n*rank//world, n*(rank+1)//world
-
-
-def panels(n, width, world, split_owners):
-    for owner in range(world) if split_owners else (None,):
-        lo, hi = bounds(n, owner, world) if owner is not None else (0, n)
+def panels(n, width, world):
+    for owner in range(world):
+        lo, hi = interval(n, owner, world)
         for start in range(lo, hi, width):
             yield start, min(start+width, hi), owner
 
@@ -150,27 +121,23 @@ class TPRotation:
         if self.dtype not in (torch.float32, torch.float64) or qr.dtype != self.dtype:
             raise ValueError('Bases must use FP32 or FP64 accumulation precision')
         for q, n in ((ql, self.m), (qr, self.n)):
-            a, z = bounds(n, self.rank, self.world)
+            a, z = interval(n, self.rank, self.world)
             expected = (z-a, n) if axis == 0 else (n, z-a)
             if tuple(q.shape) != expected or not q.is_cuda:
                 raise ValueError(f'Expected delivered TP basis {expected}')
-        self.scratch_bytes = 0
         self._broadcast_buffers = {}
 
-    def rotate(self, x, direction, mode='baseline'):
-        if direction not in ('forward', 'reverse') or mode != 'baseline':
-            raise ValueError((direction, mode))
-        a, z = bounds((self.m, self.n)[self.axis], self.rank, self.world)
+    def rotate(self, x, direction):
+        if direction not in ('forward', 'reverse'):
+            raise ValueError(direction)
+        a, z = interval((self.m, self.n)[self.axis], self.rank, self.world)
         expected = (z-a, self.n) if self.axis == 0 else (self.m, z-a)
         if tuple(x.shape) != expected or x.device != self.ql.device:
             raise ValueError(f'Expected local input {expected} on basis device')
         if x.dtype not in (torch.float16, torch.bfloat16, self.dtype):
             raise ValueError('Input precision must match bases or be FP16/BF16')
         x = x.to(self.dtype)
-        return self._baseline(x, direction)
-
-    def _baseline(self, x, direction):
-        """Two distributed GEMMs, each completed before the next; local full mid."""
+        # Two distributed GEMMs with one local-shard-sized intermediate.
         m, n, axis = self.m, self.n, self.axis
         # Forward overwrites every middle element; reverse overwrites every out element.
         middle = torch.empty_like(x) if direction == 'forward' else torch.zeros_like(x)
@@ -182,7 +149,6 @@ class TPRotation:
             if packet is None:
                 packet = torch.empty(shape, dtype=self.dtype, device=x.device)
                 self._broadcast_buffers[shape] = packet
-                self.scratch_bytes += packet.numel()*packet.element_size()
             # Prior consumers and the next collective are ordered on this stream.
             if self.rank == owner:
                 packet.copy_(piece)
@@ -190,8 +156,8 @@ class TPRotation:
             return packet
 
         if axis == 0:
-            for start, stop, owner in panels(m, width, self.world, True):
-                lo, _ = bounds(m, owner, self.world)
+            for start, stop, owner in panels(m, width, self.world):
+                lo, _ = interval(m, owner, self.world)
                 if direction == 'forward':
                     piece = self.ql[:, start:stop].T @ x
                     dist.reduce(piece, dst=owner)
@@ -201,8 +167,8 @@ class TPRotation:
                     piece = broadcast(x[start-lo:stop-lo] if self.rank == owner else None,
                                       (stop-start, n), owner)
                     middle.addmm_(self.ql[:, start:stop], piece)
-            for start, stop, owner in panels(n, width, self.world, True):
-                lo, _ = bounds(n, owner, self.world)
+            for start, stop, owner in panels(n, width, self.world):
+                lo, _ = interval(n, owner, self.world)
                 piece = broadcast(self.qr[start-lo:stop-lo] if self.rank == owner else None,
                                   (stop-start, n), owner)
                 if direction == 'forward':
@@ -210,16 +176,16 @@ class TPRotation:
                 else:
                     out[:, start:stop] = middle @ piece.T
         else:
-            for start, stop, owner in panels(m, width, self.world, True):
-                lo, _ = bounds(m, owner, self.world)
+            for start, stop, owner in panels(m, width, self.world):
+                lo, _ = interval(m, owner, self.world)
                 piece = broadcast(self.ql[:, start-lo:stop-lo] if self.rank == owner else None,
                                   (m, stop-start), owner)
                 if direction == 'forward':
                     middle[start:stop] = piece.T @ x
                 else:
                     middle.addmm_(piece, x[start:stop])
-            for start, stop, owner in panels(n, width, self.world, True):
-                lo, _ = bounds(n, owner, self.world)
+            for start, stop, owner in panels(n, width, self.world):
+                lo, _ = interval(n, owner, self.world)
                 if direction == 'forward':
                     piece = broadcast(middle[:, start-lo:stop-lo] if self.rank == owner else None,
                                       (m, stop-start), owner)
@@ -229,10 +195,8 @@ class TPRotation:
                     dist.reduce(piece, dst=owner)
                     if self.rank == owner:
                         out[:, start-lo:stop-lo].copy_(piece)
-        # Completion remains required; per-panel timing events/bookkeeping are disabled.
+        # Preserve the completed-output contract for both layouts and directions.
         torch.cuda.current_stream().synchronize()
-        self.metrics = dict(mode='baseline', diagnostics='disabled',
-                            retained_panel_scratch_bytes=self.scratch_bytes)
         return out
 
 
@@ -334,9 +298,7 @@ def refresh_qr(b, variance):
         dist.all_reduce(estimate)
         order = torch.argsort(estimate, descending=True, stable=True)
         power = permute_state(b, power, order, 1)
-        # The old validation-only copy is unnecessary: power is dead after QR.
-        # work = power.clone()
-        work = power
+        work = power  # QR may overwrite the now-dead power product.
         new = torch.empty_like(q)
         torch.cuda.synchronize()
         width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
@@ -344,20 +306,7 @@ def refresh_qr(b, variance):
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
         torch.cuda.synchronize()
-        # Refresh residual/orthogonality safety checks are intentionally disabled.
-        # rr = torch.tensor(rows, device=q.device)[:, None]
-        # cc = torch.tensor(cols, device=q.device)[None, :]
-        # r = work.masked_fill(rr > cc, 0)
-        # residual = owner_product(b, new, r, n)-power
-        # orth = owner_product(b, new, new, n, transpose=True)-(rr == cc).to(q.dtype)
-        # norms = torch.stack([residual.square().sum(), power.square().sum(), orth.square().sum()])
-        # dist.all_reduce(norms)
-        # norms = norms.sqrt()
-        # valid = (fp32.qr_residual(fp32.bits(norms[0]), fp32.bits(norms[1]))
-        #          and fp32.orthogonality(fp32.bits(norms[2]), n))
-        # residual_norm, power_norm, orth_norm = norms.tolist()
-        # if not valid:
-        #     raise RuntimeError(('Invalid refresh QR', n, residual_norm, power_norm, orth_norm))
+        # Runtime numerical quality checks are disabled; tests check Q/R independently.
         bases.append(new)
         orders.append(order)
         # Diagnostic-only device-to-host copies are intentionally disabled.
@@ -603,7 +552,7 @@ class DistributedSOAP(torch.optim.Optimizer):
                     target.copy_(value)
                 b.state.update(Q=state.pop('Q'), ready=True)
                 state.update(rotation=TPRotation(*b.state['Q'], b.shape, b.axis, group['rotation_width']),
-                             done=torch.cuda.Event(), times={})
+                             done=torch.cuda.Event())
 
     def close(self):
         for b in self._bootstraps.values():

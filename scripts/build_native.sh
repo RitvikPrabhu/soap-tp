@@ -1,166 +1,64 @@
 #!/usr/bin/env bash
-
-# Build the pinned math, ELPA, and SLATE submodules. The caller supplies the
-# compiler, MPI, and GPU environment; this script does not load or discover it.
-set -eo pipefail
-
-usage() {
-    cat <<'EOF'
-Usage: scripts/build_native.sh <cpu|cuda|rocm> [--skip-elpa] [--skip-slate]
-
-Builds ELPA and SLATE into build/. Use a skip flag when that library is already
-available and set ELPA_PREFIX or SLATE_PREFIX to its installation prefix.
-OpenBLAS and ScaLAPACK are built from the pinned submodules when either native
-library is selected.
-
-Environment:
-  BUILD_JOBS           Parallel jobs (default: 8)
-  ELPA_BUILD_JOBS      ELPA build jobs (default: 1)
-  SOAP_TP_BUILD_ROOT   Build directory (default: <repo>/build)
-  MATH_PREFIX          OpenBLAS/ScaLAPACK install prefix
-  ELPA_PREFIX          ELPA install prefix
-  SLATE_PREFIX         SLATE install prefix
-  ELPA_CONFIGURE_ARGS  Additional ELPA configure arguments
-  SLATE_CMAKE_ARGS     Additional SLATE CMake arguments
-EOF
+# Build the pinned ELPA source with our numerical fixes, then the HIP QR panel.
+# Supply a compatible MPI/Fortran/ROCm environment; this script loads no modules.
+set -euo pipefail
+if [[ "${1:-}" == --help ]]; then
+    echo 'Usage: MATH_PREFIX=/path/to/blas-scalapack GPU_ARCH=gfx90a scripts/build_native.sh'
+    echo 'Optional: SOAP_TP_BUILD_ROOT, ELPA_PREFIX, BUILD_JOBS, CC, CXX, FC, HIPCC'
+    exit 0
+fi
+root="$(cd "$(dirname "$0")/.." && pwd)"
+build="${SOAP_TP_BUILD_ROOT:-$root/build}"
+source="$build/elpa-source"
+prefix="${ELPA_PREFIX:-$build/elpa-install}"
+: "${GPU_ARCH:?Select the ROCm GPU target, e.g. gfx90a}"
+: "${ROCM_PATH:?Set ROCm installation prefix}"
+# An explicit math prefix reuses MPI-compatible libraries; otherwise build the
+# pinned public math submodules. Compiler/MPI selection is always the caller's.
+if [[ -z "${MATH_PREFIX:-}" ]]; then
+    export MATH_PREFIX="$build/math-install"
+    cmake -S "$root/third_party/openblas" -B "$build/openblas" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$MATH_PREFIX" \
+        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=ON \
+        -DBUILD_WITHOUT_LAPACKE=ON -DBUILD_TESTING=OFF
+    cmake --build "$build/openblas" --target openblas_static openblas_shared --parallel "${BUILD_JOBS:-1}"
+    cmake --install "$build/openblas"
+    cmake -S "$root/third_party/scalapack" -B "$build/scalapack" \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$MATH_PREFIX" \
+        -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=OFF -DSCALAPACK_BUILD_TESTS=OFF \
+        -DBLAS_LIBRARIES="$MATH_PREFIX/lib/libopenblas.a" \
+        -DLAPACK_LIBRARIES="$MATH_PREFIX/lib/libopenblas.a"
+    cmake --build "$build/scalapack" --parallel "${BUILD_JOBS:-1}"
+    cmake --install "$build/scalapack"
+fi
+expected=202e14d535cb07e1193fdc5e5cea726eb5faa44f
+[[ "$(git -C "$root/third_party/elpa" rev-parse HEAD)" == "$expected" ]] || {
+    echo "ELPA submodule must be at $expected" >&2; exit 1;
 }
-
-PROFILE="${1:-}"
-case "${PROFILE}" in
-    cpu|cuda|rocm) ;;
-    -h|--help) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
-esac
-shift
-
-BUILD_ELPA=1
-BUILD_SLATE=1
-while (( $# > 0 )); do
-    case "$1" in
-        --skip-elpa) BUILD_ELPA=0 ;;
-        --skip-slate) BUILD_SLATE=0 ;;
-        -h|--help) usage; exit 0 ;;
-        *) usage >&2; exit 2 ;;
-    esac
-    shift
-done
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_ROOT="${SOAP_TP_BUILD_ROOT:-${ROOT}/build}"
-MATH_PREFIX="${MATH_PREFIX:-${BUILD_ROOT}/math-install}"
-ELPA_PREFIX="${ELPA_PREFIX:-${BUILD_ROOT}/elpa-install/${PROFILE}}"
-SLATE_PREFIX="${SLATE_PREFIX:-${BUILD_ROOT}/slate-install/${PROFILE}}"
-JOBS="${BUILD_JOBS:-8}"
-ELPA_JOBS="${ELPA_BUILD_JOBS:-1}"
-export ELPA_PREFIX SLATE_PREFIX
-
-case "${PROFILE}" in
-    cpu)
-        ELPA_GPU_ARGS=()
-        SLATE_GPU_BACKEND=none
-        ;;
-    cuda)
-        ELPA_GPU_ARGS=(
-            --enable-nvidia-gpu-kernels
-            --enable-gpu-streams=nvidia
-        )
-        SLATE_GPU_BACKEND=cuda
-        ;;
-    rocm)
-        ELPA_GPU_ARGS=(
-            --enable-amd-gpu-kernels
-            --enable-gpu-streams=amd
-            --with-rocsolver=yes
-        )
-        SLATE_GPU_BACKEND=hip
-        ;;
-esac
-
-read -r -a EXTRA_ELPA_ARGS <<<"${ELPA_CONFIGURE_ARGS:-}"
-read -r -a EXTRA_SLATE_ARGS <<<"${SLATE_CMAKE_ARGS:-}"
-
-if [[ "${BUILD_ELPA}" == "1" || "${BUILD_SLATE}" == "1" ]]; then
-    OPENBLAS_SOURCE="${ROOT}/third_party/openblas"
-    SCALAPACK_SOURCE="${ROOT}/third_party/scalapack"
-    OPENBLAS_BUILD="${BUILD_ROOT}/math/openblas"
-    SCALAPACK_BUILD="${BUILD_ROOT}/math/scalapack"
-
-    cmake -S "${OPENBLAS_SOURCE}" -B "${OPENBLAS_BUILD}" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="${MATH_PREFIX}" \
-        -DCMAKE_INSTALL_LIBDIR=lib \
-        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-        -DBUILD_STATIC_LIBS=ON \
-        -DBUILD_SHARED_LIBS=ON \
-        -DBUILD_WITHOUT_LAPACKE=ON \
-        -DBUILD_TESTING=OFF
-    cmake --build "${OPENBLAS_BUILD}" \
-        --target openblas_static openblas_shared --parallel "${JOBS}"
-    cmake --install "${OPENBLAS_BUILD}"
-
-    cmake -S "${SCALAPACK_SOURCE}" -B "${SCALAPACK_BUILD}" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="${MATH_PREFIX}" \
-        -DCMAKE_INSTALL_LIBDIR=lib \
-        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-        -DBUILD_SHARED_LIBS=OFF \
-        -DSCALAPACK_BUILD_TESTS=OFF \
-        -DBLAS_LIBRARIES="${MATH_PREFIX}/lib/libopenblas.a" \
-        -DLAPACK_LIBRARIES="${MATH_PREFIX}/lib/libopenblas.a"
-    cmake --build "${SCALAPACK_BUILD}" --parallel "${JOBS}"
-    cmake --install "${SCALAPACK_BUILD}"
-fi
-
-if [[ "${BUILD_ELPA}" == "1" ]]; then
-    ELPA_SOURCE="${ROOT}/third_party/elpa"
-    ELPA_BUILD="${BUILD_ROOT}/elpa/${PROFILE}"
-
-    (cd "${ELPA_SOURCE}" && ./autogen.sh)
-    mkdir -p "${ELPA_BUILD}" "${ELPA_PREFIX}"
-    (
-        cd "${ELPA_BUILD}"
-        # ELPA restores its initial LDFLAGS after probing ScaLAPACK but keeps
-        # -lscalapack in LIBS.  Preserve the pinned math-library search path
-        # and OpenBLAS archive for its later GPU-library probes and final link.
-        # This is required when the libraries live outside the compiler's
-        # default search paths, as they do in this build tree.
-        LDFLAGS="-L${MATH_PREFIX}/lib${LDFLAGS:+ ${LDFLAGS}}" \
-        LIBS="${MATH_PREFIX}/lib/libopenblas.a${LIBS:+ ${LIBS}}" \
-        SCALAPACK_LDFLAGS="-L${MATH_PREFIX}/lib -lscalapack ${MATH_PREFIX}/lib/libopenblas.a" \
-        "${ELPA_SOURCE}/configure" \
-            --prefix="${ELPA_PREFIX}" \
-            --with-mpi=yes \
-            --with-test-programs=no \
-            "${ELPA_GPU_ARGS[@]}" \
-            "${EXTRA_ELPA_ARGS[@]}"
-    )
-    # ELPA's generated Fortran dependencies do not order the GPU test helper
-    # after the production module that provides hip_functions.mod.  Build the
-    # production library first, then invoke the install subtargets directly;
-    # the top-level install target otherwise builds an unconditional noinst
-    # test helper even when --with-test-programs=no was configured.
-    make -C "${ELPA_BUILD}" -j"${ELPA_JOBS}" libelpa.la
-    make -C "${ELPA_BUILD}" -j"${ELPA_JOBS}" install-exec-am install-data-am
-fi
-
-if [[ "${BUILD_SLATE}" == "1" ]]; then
-    SLATE_SOURCE="${ROOT}/third_party/slate"
-    SLATE_BUILD="${BUILD_ROOT}/slate/${PROFILE}"
-
-    cmake -S "${SLATE_SOURCE}" -B "${SLATE_BUILD}" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="${SLATE_PREFIX}" \
-        -DCMAKE_INSTALL_LIBDIR=lib \
-        -DBUILD_SHARED_LIBS=ON \
-        -DBUILD_TESTING=OFF \
-        -Dbuild_tests=OFF \
-        -Dgpu_backend="${SLATE_GPU_BACKEND}" \
-        -DBLAS_LIBRARIES="-L${MATH_PREFIX}/lib;-lopenblas" \
-        -DLAPACK_LIBRARIES="-L${MATH_PREFIX}/lib;-lopenblas" \
-        "${EXTRA_SLATE_ARGS[@]}"
-    cmake --build "${SLATE_BUILD}" --parallel "${JOBS}"
-    cmake --install "${SLATE_BUILD}"
-fi
-
-printf 'MATH_PREFIX=%s\nELPA_PREFIX=%s\nSLATE_PREFIX=%s\n' \
-    "${MATH_PREFIX}" "${ELPA_PREFIX}" "${SLATE_PREFIX}"
+# Copy pinned public source, never mutate the upstream submodule or reuse a
+# stale patched source tree. A fresh build root makes the inputs unambiguous.
+[[ ! -e "$source" ]] || { echo "Use a fresh build root: $source exists" >&2; exit 1; }
+mkdir -p "$source" "$build/elpa" "$prefix"
+git -C "$root/third_party/elpa" archive "$expected" | tar -x -C "$source"
+patch --batch --fuzz=0 -p1 -d "$source" < "$root/patches/elpa-soap.patch"
+(cd "$source" && ./autogen.sh)
+(
+    cd "$build/elpa"
+    export CC="${CC:-mpicc}" CXX="${CXX:-mpicxx}" FC="${FC:-mpifort}"
+    export HIPCC="${HIPCC:-hipcc}" HIPCCFLAGS="-O3 --offload-arch=$GPU_ARCH"
+    export LDFLAGS="-L$MATH_PREFIX/lib -L$ROCM_PATH/lib ${LDFLAGS:-}"
+    export LIBS="-lscalapack $MATH_PREFIX/lib/libopenblas.a ${LIBS:-}"
+    export SCALAPACK_LDFLAGS="-L$MATH_PREFIX/lib -lscalapack $MATH_PREFIX/lib/libopenblas.a"
+    "$source/configure" --prefix="$prefix" --with-mpi=yes --with-test-programs=no \
+        --enable-amd-gpu-kernels --enable-gpu-streams=amd --with-rocsolver=yes \
+        --disable-avx512-kernels
+    # Build/install the production library without ELPA's unordered test helpers.
+    make -j"${BUILD_JOBS:-1}" libelpa.la
+    make install-exec-am install-data-am
+)
+"${HIPCC:-hipcc}" -O2 -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee \
+    --offload-arch="$GPU_ARCH" -shared -fPIC "$root/src/soap_tp/csrc/blocked_panel_qr.hip" \
+    -o "$build/libblocked_panel_qr.so"
+printf 'ELPA_LIBRARY=%s/lib/libelpa.so\nSOAP_BLOCKED_PANEL_LIBRARY=%s/libblocked_panel_qr.so\n' "$prefix" "$build"

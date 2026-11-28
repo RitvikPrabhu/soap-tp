@@ -106,14 +106,13 @@ def test_normalization_extremes_and_boundary(engine):
     assert exponent == 145
     torch.testing.assert_close(work, -torch.eye(64)/16, rtol=0, atol=0)
 
-    # Squared norms 13/16, 1 and 5/4 bracket an exact power-of-two boundary.
-    # Avoid near-midpoint sqrt rounding, which differs across CPU backends.
-    for diagonal, expected_exponent in [([.75, .5], 0), ([1., 0.], -1), ([1., .5], -1)]:
-        s = torch.diag(torch.tensor(diagonal))
-        with FP32Only():
-            work, exponent = engine.normalized_input(s)
-        assert exponent == expected_exponent
-        torch.testing.assert_close(work, -s*2.**expected_exponent, rtol=0, atol=0)
+    # FP32 norm rounds up to the power-of-two boundary; FP64 stays below it.
+    s = torch.diag(torch.tensor([torch.nextafter(torch.tensor(1.), torch.tensor(0.)).item(), 2**-12]))
+    with FP32Only():
+        work, exponent = engine.normalized_input(s)
+    reference_exponent = -math.frexp(torch.linalg.vector_norm(s.double()).item())[1]
+    assert exponent == -1 and reference_exponent == 0
+    assert torch.equal(work, -s/2)
 
 
 @pytest.mark.parametrize('scale', [2.**-120, 1., 2.**120])
@@ -283,7 +282,7 @@ def test_rotation_retains_conversion_and_explicit_fp64_completion(
         synchronize=lambda: waits.append(True)))
     # The rotation backend already returns completed output. Only the wrapper's
     # same-dtype FP32 wait is redundant; other completion contracts stay intact.
-    rotation = SimpleNamespace(rotate=lambda x, direction, mode: x.to(result_dtype))
+    rotation = SimpleNamespace(rotate=lambda x, direction: x.to(result_dtype))
     value = torch.tensor([.5, -2., 0.], dtype=input_dtype)
     result = soap.rotate(rotation, value, 'forward', output_dtype)
     assert result.dtype == output_dtype
@@ -359,3 +358,25 @@ def test_refresh_with_empty_tp_ownership(tmp_path):
     import torch.multiprocessing as mp
 
     mp.spawn(_empty_tp_refresh, args=(f'file://{tmp_path}/gloo',), nprocs=8, join=True)
+
+
+def test_block_cyclic_ownership_and_column_major_storage(monkeypatch):
+    # Uneven tails, empty owners and both grid orientations, without MPI workers.
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, 'zeros', lambda shape, **kw: zeros(shape, dtype=kw['dtype']))
+    monkeypatch.setattr(dist, 'is_initialized', lambda: True)
+    for grid in ((1, 2), (2, 2), (2, 4), (4, 2)):
+        world = math.prod(grid)
+        monkeypatch.setattr(dist, 'get_world_size', lambda: world)
+        for n, block in ((0, 2), (3, 1), (17, 3), (35, 8)):
+            for rank in range(world):
+                monkeypatch.setattr(dist, 'get_rank', lambda: rank)
+                rows, cols = bootstrap.indices(n, block, grid, rank)
+                assert rows == tuple(i for i in range(n) if i//block % grid[0] == rank//grid[1])
+                assert cols == tuple(i for i in range(n) if i//block % grid[1] == rank % grid[1])
+                tile = bootstrap.allocate(n, block, grid, torch.float32)
+                assert tile.shape == (max(1, len(rows)), max(1, len(cols)))
+                assert tile.stride() == (1, max(1, len(rows)))
+                assert torch.count_nonzero(tile) == 0
+    with pytest.raises(ValueError, match='grid'):
+        bootstrap.allocate(17, 3, (2, 2), torch.float32)
