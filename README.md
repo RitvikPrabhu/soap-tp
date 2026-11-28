@@ -10,7 +10,7 @@ CPU or CUDA matrix implementation. Replicated vectors use FP32 Adam coordinates.
 Bootstrap can also explicitly select FP64; the complete optimizer is FP32 only.
 
 See [BUILD.md](BUILD.md) for a clean install, the pinned ELPA patch/build, and
-[examples/check_tp.py](examples/check_tp.py) for a small runnable check. There
+[examples/train.py](examples/train.py) for a minimal optimization example. There
 are no mandatory pybind extensions or SLATE dependency.
 
 ## Read the algorithm
@@ -73,10 +73,10 @@ Runtime bootstrap eigenpair and recurring QR residual/orthogonality checks are
 **disabled**, matching the starting implementation. Native status, layout,
 precision, finite-Gram and distributed participation checks remain active.
 `TPBootstrap.validate` is an explicit, optional eigenpair check, not called by
-the default optimizer. The example checks actual bootstrap and QR quality
-outside timing, and verifies serialized checkpoint continuation.
+the default optimizer. Correctness/performance validation programs and their
+results are maintained outside this source-only branch.
 
-`soap_step(..., boundaries=True)` exposes intermediates for numerical tests;
+`soap_step(..., boundaries=True)` exposes intermediates for numerical replay;
 it is off by default. Performance clocks and operation counters belong in the
 caller/test, not the optimizer. No end-to-end FP32 certification of external
 rocSOLVER/rocBLAS internals is claimed.

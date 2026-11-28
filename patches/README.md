@@ -22,5 +22,5 @@ The six additions have distinct numerical or lifetime responsibilities:
 These are retained numerical fixes, not a new solver or a general vendor
 refactor. Upstream source and license notices remain intact. The patch does
 not certify the internal precision of rocSOLVER/rocBLAS. Runtime quality checks
-in our Python bootstrap/QR refresh are disabled; the runnable check evaluates
-actual eigenpair and QR residuals/orthogonality outside performance clocks.
+in our Python bootstrap/QR refresh are disabled. Independent numerical checks
+are external validation programs, not part of the source-only distribution.

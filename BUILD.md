@@ -37,7 +37,6 @@ the old pybind/low-level duplicate APIs are not part of this implementation.
  # Compile mpi4py against the active MPI rather than accepting a generic MPI wheel.
  python -m pip install --no-binary=mpi4py mpi4py==4.1.2
  python -m pip install --no-deps .
- python -m pip install 'pytest>=8'
 ```
 
 The wheel needs no native Python extension or pybind headers. `--no-deps`
@@ -86,31 +85,23 @@ and GPU-aware Cray MPI, import `torch` before `from mpi4py import MPI`, as the
 example does. Importing MPI first loads system HIP/HSA before Torch's bundled
 copies and made all ranks report no HIP GPUs in the paired initialization check.
 
-## Check an installed package
+## Run the installed package
 
-CPU checks do not need ELPA, HIP or an MPI launcher:
-
-```bash
- python -m pytest -q tests/unit -k 'not empty_tp_ownership'
-```
-
-The empty-TP-ownership test launches eight CPU Gloo workers; run the complete
-suite only where local process policy permits it. On allocated GPUs, launch
-the generated-input example with 2, 4 or 8 ranks and one visible GPU per rank.
-For Frontier's Slurm launcher:
+The minimal example minimizes a row-sharded quadratic objective with ordinary
+updates and a QR refresh. It uses the installed package and the external native
+library paths set above, without validation observers or numerical fixtures.
+On one allocated Frontier node, launch 2, 4 or 8 ranks with one visible GPU each:
 
 ```bash
- check_script="$PWD/examples/check_tp.py"
+ example="$PWD/examples/train.py"
+ export MASTER_ADDR=127.0.0.1 MASTER_PORT=29500
  cd /tmp
  srun -N1 -n8 -c7 --gpus-per-task=1 --gpu-bind=closest \
-     python "$check_script"
+     python "$example"
 ```
 
-On other systems use the site's MPI launcher and GPU assignment. The example
-uses the installed `soap_tp`, not a research directory or editable-source
-fallback. It checks both sharding layouts, actual ELPA bootstrap quality,
-actual native QR reconstruction/orthogonality and checkpoint continuation.
-It is a correctness check, **not** a clean performance measurement: it gathers
-only tiny check matrices and performs FP64 reference calculations on CPU.
-Default optimizer runtime quality validation remains disabled as documented
-in README.md. There are no automatic precision or solver fallbacks.
+On other systems use the site's MPI launcher and GPU assignment. All ranks
+must share a reachable rendezvous address and port. Default optimizer runtime
+quality validation remains disabled as documented in README.md. Independent
+correctness/performance harnesses and results are kept outside this source-only
+repository. There are no automatic precision or solver fallbacks.
