@@ -1,4 +1,4 @@
-# Install the ROCm PyTorch wheel and an MPI-matched mpi4py first (see BUILD.md).
+# Install the ROCm PyTorch wheel and an MPI-matched mpi4py first (see README.md).
 torch>=2.6
 mpi4py>=4
 setuptools>=68

@@ -1,4 +1,4 @@
-"""Typed SOAP coefficients and exact mathematical guards on binary32 bits."""
+"""FP32 coefficients, bias correction and residual checks."""
 import torch
 
 
@@ -45,7 +45,7 @@ def coefficients(state, reference, lr, betas, eps, decay):
 def step_size(c, step, correct_bias):
     if not correct_bias:
         return c['lr']
-    # Preserve the original ratio-before-learning-rate order.
+    # Compute the bias-correction ratio before multiplying by the learning rate.
     return c['lr']*((1-integer_power(c['beta2'], step)).sqrt()
                     /(1-integer_power(c['beta1'], step)))
 

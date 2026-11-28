@@ -1,9 +1,4 @@
-"""Full-factor SOAP: native TP parameters/moments/bases, block-cyclic Grams.
-
-soap_step is the algorithm; DistributedSOAP adds parameter groups, common
-unscaling/clipping and rank-local checkpoints. FP32 weights/gradients/bases only.
-Torch WORLD must match the MPI communicator. No tensor is globally gathered.
-"""
+"""Tensor-parallel SOAP updates and the PyTorch optimizer interface."""
 import math
 import torch
 import torch.distributed as dist
@@ -22,14 +17,11 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
               lr=.003, betas=(.95, .95), eps=1e-8, weight_decay=.01,
               shampoo_beta=.95, correct_bias=True, refresh_interval=10,
               boundaries=False):
-    """Mutate an FP32 local parameter shard and its persistent local state.
+    """Update a local FP32 shard using already unscaled/clipped gradients.
 
-    Call with state={} initially and an owned TPBootstrap context. Gradients
-    must already be unscaled/clipped and complete native TP shards. The first
-    gradient builds bases but performs NO parameter/moment/counter update.
-    Every return preserves the qualified baseline's completed-state boundary.
-    ``boundaries`` exposes existing local intermediates for numerical replay.
-    A zero refresh_interval is for fixed-basis experiments, not normal SOAP.
+    Start with state={}. The first gradient initializes bases without updating
+    weights or moments. Work is complete on return. Set boundaries=True to
+    return intermediates, or refresh_interval=0 to keep the initial bases.
     """
     if param.dtype != torch.float32 or bootstrap.dtype != torch.float32:
         raise ValueError('Full SOAP requires FP32 master weights and bases')
@@ -94,7 +86,7 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
 
 
 def rotate(rotation, value, direction, dtype):
-    """Baseline completes FP32 output; other output/conversion waits are retained."""
+    """Rotate and wait for any output dtype conversion."""
     result = rotation.rotate(value.to(dtype), direction)
     if dtype != torch.float32 or value.dtype != dtype or result.dtype != dtype:
         result = result.to(dtype)
@@ -281,11 +273,9 @@ def permute_state(b, value, order, side):
 
 @torch.no_grad()
 def refresh_qr(b, variance):
-    """Power iteration QR(GG Q), stable exact Rayleigh ordering and publication.
+    """Refresh bases with QR(GG Q), then permute variance by Rayleigh order.
 
-    Full bases stay native TP. Validation-only products are disabled; all
-    power/QR collectives remain. A native error on the second basis cannot
-    publish the first or permute the caller's variance.
+    Replace the bases only after both QR calls succeed.
     """
     if b.dtype != torch.float32 or variance.dtype != torch.float32:
         raise ValueError('Full QR refresh requires FP32 bases and variance')
@@ -306,10 +296,8 @@ def refresh_qr(b, variance):
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
         torch.cuda.synchronize()
-        # Runtime numerical quality checks are disabled; tests check Q/R independently.
         bases.append(new)
         orders.append(order)
-        # Diagnostic-only device-to-host copies are intentionally disabled.
         last.append(dict(order=None, estimate=None, diagnostic_capture='disabled',
                          residual=None, orthogonality=None, validation='disabled',
                          backend='blocked_tp', sort_policy='stable_exact_keys_v1', qr_dispatch=stats))
@@ -321,14 +309,12 @@ def refresh_qr(b, variance):
 
 
 class DistributedSOAP(torch.optim.Optimizer):
-    """Thin PyTorch interface to soap_step, with explicit local TP layouts.
+    """PyTorch optimizer for sharded matrices and replicated vectors.
 
-    ``layouts[param] = (global_shape, axis)``: axis 0/1 for TP matrices; None
-    only for replicated vectors with complete gradients averaged across ranks.
-    All ranks must use identical parameter/group order. Only Torch WORLD with
-    the matching MPI communicator is supported, not arbitrary TP subgroups.
-    Checkpoint model weights separately; optimizer checkpoints are rank-local
-    tensors/metadata and require the same ownership and parameter order.
+    layouts[param] = (global_shape, axis), with axis=0/1 for matrices or None
+    for vectors. Torch WORLD and MPI must match, including parameter order.
+    Vector gradients must already be averaged across ranks. Checkpoints are
+    rank-local and require the same layouts; save model weights separately.
     """
     def __init__(self, params, *, layouts, elpa_library=None, mpi_comm=None,
                  tp_group=None, lr=.003, betas=(.95, .95), eps=1e-8,
@@ -414,8 +400,7 @@ class DistributedSOAP(torch.optim.Optimizer):
             raise ValueError('Scale and clipping norm must be positive')
         parameters = [p for group in self.param_groups for p in group['params']]
         device = parameters[0].device
-        # Same coordinated participation check and global clipping as the
-        # qualified training adapter; replicated vectors contribute only once.
+        # Count replicated vectors only once in the global clipping norm.
         present = torch.tensor([p.grad is not None for p in parameters], device=device, dtype=torch.int32)
         low, high = present.clone(), present.clone()
         dist.all_reduce(low, op=dist.ReduceOp.MIN)

@@ -1,4 +1,4 @@
-"""Full-square FP32 TP QR: replicated bounded panels, compact WY, local BLAS3."""
+"""Distributed Householder QR with HIP panel factorization."""
 import ctypes
 import hashlib
 import os

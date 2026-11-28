@@ -1,7 +1,6 @@
-"""Native TP -> owned Gram EMA -> canonicalized TP eigenbases (ELPA1 in SOAP).
+"""Distributed Gram matrices and ELPA bootstrap.
 
-No optimizer update, gradient redistribution, global GPU matrix, or CPU solve.
-The current stream owns returned storage; bootstrap waits for both deliveries.
+Returned bases belong to the current stream; both deliveries finish before return.
 """
 import ctypes as C
 import math
@@ -139,7 +138,7 @@ def distributed_norm_parts(x, columns=None, n=None):
 
 
 class ELPA:
-    """Official installed C API, device pointers, caller's MPI communicator."""
+    """ELPA C API bindings for GPU matrices."""
     def __init__(self, library, solver=1, *, precision='fp32'):
         if precision not in ('fp32', 'fp64'):
             raise ValueError('precision must be fp32 or fp64')

@@ -1,5 +1,5 @@
-include README.md BUILD.md
-recursive-include patches *.patch *.md
+include README.md
+recursive-include patches *.patch
 recursive-include scripts *.sh
 recursive-include examples *.py
 recursive-include src *.hip
