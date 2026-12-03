@@ -1,5 +1,4 @@
 """Tensor-parallel SOAP updates and the PyTorch optimizer interface."""
-import math
 import torch
 import torch.distributed as dist
 
@@ -12,25 +11,30 @@ def _tuned_blocks(shape, world, grid):
             and len(shape) == 2)
 
 
-
 @torch.no_grad()
 def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
               lr=.003, betas=(.95, .95), eps=1e-8, weight_decay=.01,
               shampoo_beta=.95, correct_bias=True, refresh_interval=10,
               boundaries=False):
-    """Update one FP32 TP shard using an already prepared gradient."""
+    """Update one FP32 TP shard using an already prepared gradient.
 
-    # Initialize local optimizer state.
+    Persistent Adam moments live in `state`. Distributed Gram statistics,
+    TP eigenbases, rotation buffers, and coefficient caches live in `bootstrap`.
+    The first gradient initializes bases but does not update the parameter.
+    """
+
+    # PyTorch stores only the local Adam state; bootstrap owns runtime resources.
     if not state:
         state.update(
             step=0,
             M=torch.zeros_like(param),
             V=torch.zeros_like(param),
-            rotation=None,
         )
 
-    coef = fp32.coefficients(state, param, lr, betas, eps, weight_decay)
-    rotation = state['rotation']
+    coef = fp32.coefficients(
+        bootstrap.scalar_cache, param, lr, betas, eps, weight_decay
+    )
+    rotation = bootstrap.rotation
 
     # First gradient initializes the bases without updating weights.
     if rotation is None:
@@ -39,14 +43,14 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
         else:
             bootstrap.run(gradient, beta=shampoo_beta)
 
-        state['rotation'] = TPRotation(
+        bootstrap.rotation = TPRotation(
             *bootstrap.state['Q'],
             bootstrap.shape, bootstrap.axis, rotation_width
         )
         return
 
     # 1. Rotate gradient into SOAP coordinates.
-    z = rotate(rotation, gradient, 'forward', param.dtype)
+    z = rotation.rotate(gradient, 'forward')
 
     # 2. Adam in rotated coordinates.
     state['step'] += 1
@@ -62,7 +66,7 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
     step_size = fp32.step_size(coef, state['step'], correct_bias)
 
     # 3. Rotate update back and modify local weights.
-    u = rotate(rotation, c, 'reverse', param.dtype)
+    u = rotation.rotate(c, 'reverse')
     param.addcmul_(u, -step_size, value=1)
 
     predecay_weight = param.detach().clone() if boundaries else None
@@ -71,21 +75,17 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
 
     # 4. Preserve momentum in original coordinates before basis refresh.
     moment_after_adam = state['M']
-    native_m = rotate(rotation, state['M'], 'reverse', param.dtype)
+    native_m = rotation.rotate(state['M'], 'reverse')
 
-    # 5. Update Gram statistics and optionally refresh bases.
+    # 5. Update BC Gram statistics; refresh TP bases when scheduled.
     bootstrap.form_grams(gradient, beta=shampoo_beta)
 
     if refresh_interval and state['step'] % refresh_interval == 0:
         state['V'] = refresh_qr(bootstrap, state['V'])
-        rotation = TPRotation(
-            *bootstrap.state['Q'],
-            bootstrap.shape, bootstrap.axis, rotation_width
-        )
-        state['rotation'] = rotation
+        rotation.update_bases(*bootstrap.state['Q'])
 
-    # 6. Express momentum in the current basis.
-    state['M'] = rotate(rotation, native_m, 'forward', param.dtype)
+    # 6. Re-express momentum in the current basis (even without refresh).
+    state['M'] = rotation.rotate(native_m, 'forward')
 
     if boundaries:
         return dict(
@@ -95,16 +95,6 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
             sqrt_V=sqrt_variance, denominator=denominator,
             W_predecay=predecay_weight
         )
-
-
-
-def rotate(rotation, value, direction, dtype):
-    """Rotate and wait for any output dtype conversion."""
-    result = rotation.rotate(value.to(dtype), direction)
-    if dtype != torch.float32 or value.dtype != dtype or result.dtype != dtype:
-        result = result.to(dtype)
-        #torch.cuda.current_stream().synchronize()
-    return result
 
 
 def panels(n, width, world):
@@ -119,18 +109,31 @@ class TPRotation:
         self.m, self.n = shape
         self.axis, self.width = axis, width
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
-        self.ql, self.qr = ql, qr
-        self.dtype = ql.dtype
+        self.dtype = torch.float32
+
         if axis not in (0, 1) or not 0 < width < min(shape):
             raise ValueError('Axis must be 0/1; panels must be narrower than both dimensions')
-        if self.dtype not in (torch.float32, torch.float64) or qr.dtype != self.dtype:
-            raise ValueError('Bases must use FP32 or FP64 accumulation precision')
+
+        # Buffer allocations survive basis refreshes.
+        self._broadcast_buffers = {}
+        self.update_bases(ql, qr)
+
+    def update_bases(self, ql, qr):
+        """Install new TP eigenbases without discarding communication buffers."""
+        if ql.dtype != torch.float32 or qr.dtype != torch.float32:
+            raise ValueError('TPRotation requires FP32 bases')
+        if ql.device != qr.device:
+            raise ValueError('Both bases must be on the same GPU')
+        if hasattr(self, 'ql') and ql.device != self.ql.device:
+            raise ValueError('Basis refresh must keep the same GPU')
+
         for q, n in ((ql, self.m), (qr, self.n)):
-            a, z = interval(n, self.rank, self.world)
-            expected = (z-a, n) if axis == 0 else (n, z-a)
+            lo, hi = interval(n, self.rank, self.world)
+            expected = (hi-lo, n) if self.axis == 0 else (n, hi-lo)
             if tuple(q.shape) != expected or not q.is_cuda:
                 raise ValueError(f'Expected delivered TP basis {expected}')
-        self._broadcast_buffers = {}
+
+        self.ql, self.qr = ql, qr
 
     def rotate(self, x, direction):
         if direction not in ('forward', 'reverse'):
@@ -139,9 +142,9 @@ class TPRotation:
         expected = (z-a, self.n) if self.axis == 0 else (self.m, z-a)
         if tuple(x.shape) != expected or x.device != self.ql.device:
             raise ValueError(f'Expected local input {expected} on basis device')
-        if x.dtype not in (torch.float16, torch.bfloat16, self.dtype):
-            raise ValueError('Input precision must match bases or be FP16/BF16')
-        x = x.to(self.dtype)
+        if x.dtype != torch.float32:
+            raise ValueError("TPRotation requires FP32 input")
+
         # Two distributed GEMMs with one local-shard-sized intermediate.
         m, n, axis = self.m, self.n, self.axis
         # Forward overwrites every middle element; reverse overwrites every out element.
@@ -154,9 +157,11 @@ class TPRotation:
             if packet is None:
                 packet = torch.empty(shape, dtype=self.dtype, device=x.device)
                 self._broadcast_buffers[shape] = packet
+
             # Prior consumers and the next collective are ordered on this stream.
             if self.rank == owner:
                 packet.copy_(piece)
+
             dist.broadcast(packet, src=owner)
             return packet
 
@@ -172,6 +177,7 @@ class TPRotation:
                     piece = broadcast(x[start-lo:stop-lo] if self.rank == owner else None,
                                       (stop-start, n), owner)
                     middle.addmm_(self.ql[:, start:stop], piece)
+
             for start, stop, owner in panels(n, width, self.world):
                 lo, _ = interval(n, owner, self.world)
                 piece = broadcast(self.qr[start-lo:stop-lo] if self.rank == owner else None,
@@ -189,6 +195,7 @@ class TPRotation:
                     middle[start:stop] = piece.T @ x
                 else:
                     middle.addmm_(piece, x[start:stop])
+
             for start, stop, owner in panels(n, width, self.world):
                 lo, _ = interval(n, owner, self.world)
                 if direction == 'forward':
@@ -200,8 +207,8 @@ class TPRotation:
                     dist.reduce(piece, dst=owner)
                     if self.rank == owner:
                         out[:, start-lo:stop-lo].copy_(piece)
-        # Preserve the completed-output contract for both layouts and directions.
-        #torch.cuda.current_stream().synchronize()
+
+        # Completion is stream-ordered; callers must respect stream dependencies.
         return out
 
 
@@ -212,24 +219,30 @@ def tp_indices(b, n):
 
 
 @torch.no_grad()
-def owner_product(b, a, q, n, *, bc_left=False, transpose=False):
-    """A Q (or A.T Q): BC/TP input, TP output, bounded replicated panels."""
+def owner_product(b, a, q, n):
+    """Multiply a block-cyclic Gram by a TP basis, returning TP shards."""
     rows, cols = tp_indices(b, n)
-    ar, ac = indices(n, b.block, b.grid, b.rank) if bc_left else (rows, cols)
+    ar, ac = indices(n, b.block, b.grid, b.rank)
+
     if not hasattr(b, '_product_indices'):
         b._product_indices = {}
-    key = (n, q.device, bc_left)
+
+    key = (n, q.device)
     if key not in b._product_indices:
         b._product_indices[key] = [torch.tensor(x, device=q.device, dtype=torch.long) for x in (rows, ar, ac)]
+
     rr, ari, aci = b._product_indices[key]
+
     out = torch.empty_like(q)
     ranges = [(owner, *interval(n, owner, b.world)) for owner in range(b.world)] if b.axis == 1 else [(None, 0, n)]
     width_limit = min(b.block, max(1, n//2))
+
     for owner, lo, hi in ranges:
         for start in range(lo, hi, width_limit):
             stop = min(hi, start+width_limit)
             width = stop-start
             panel = q.new_zeros((n, width))
+
             if b.axis == 0:
                 panel[rr] = q[:, start:stop]
                 dist.all_reduce(panel)
@@ -237,11 +250,10 @@ def owner_product(b, a, q, n, *, bc_left=False, transpose=False):
                 if b.rank == owner:
                     panel.copy_(q[:, start-lo:stop-lo])
                 dist.broadcast(panel, src=owner)
+
             partial = torch.zeros_like(panel)
-            if transpose:
-                partial[aci] = a.T @ panel[ari]
-            else:
-                partial[ari] = a @ panel[aci]
+            partial[ari] = a @ panel[aci]
+
             if b.axis == 1:
                 dist.reduce(partial, dst=owner)
                 if b.rank == owner:
@@ -255,9 +267,11 @@ def owner_product(b, a, q, n, *, bc_left=False, transpose=False):
                     for rank in range(b.world):
                         rlo, rhi = interval(n, rank, b.world)
                         packets[rank, :rhi-rlo] = partial[rlo:rhi]
+
                 received = q.new_empty((height, width))
                 dist.reduce_scatter_tensor(received, packets.view(-1, width))
                 out[:, start:stop] = received[:len(rows)]
+
     return out
 
 
@@ -265,22 +279,27 @@ def permute_state(b, value, order, side):
     """Stable-key coordinate permutation; native ownership is unchanged."""
     if side != b.axis:
         return value.index_select(side, order)
+
     n = order.numel()
     lo, hi = interval(n, b.rank, b.world)
     result = torch.empty_like(value)
+
     for owner in range(b.world):
         a, z = interval(n, owner, b.world)
         for start in range(a, z, b.block):
             stop = min(z, start+b.block)
             wanted = order[start:stop]
             positions = torch.where((wanted >= lo) & (wanted < hi))[0]
+
             shape = list(value.shape)
             shape[side] = stop-start
             packet = value.new_zeros(shape)
             packet.index_copy_(side, positions, value.index_select(side, wanted[positions]-lo))
+
             dist.reduce(packet, dst=owner)
             if b.rank == owner:
                 result.narrow(side, start-lo, stop-start).copy_(packet)
+
     return result
 
 
@@ -292,42 +311,53 @@ def refresh_qr(b, variance):
     """
     if b.dtype != torch.float32 or variance.dtype != torch.float32:
         raise ValueError('Full QR refresh requires FP32 bases and variance')
+
     bases, orders, last = [], [], []
     for n, gram, q in zip(b.shape, b.grams, b.state['Q']):
         rows, cols = tp_indices(b, n)
-        power = owner_product(b, gram, q, n, bc_left=True)
+        power = owner_product(b, gram, q, n)
+
         estimate = q.new_zeros(n)
         estimate[torch.tensor(cols, device=q.device, dtype=torch.long)] = (q*power).sum(0)
         dist.all_reduce(estimate)
+
         order = torch.argsort(estimate, descending=True, stable=True)
         power = permute_state(b, power, order, 1)
+
         work = power  # QR may overwrite the now-dead power product.
         new = torch.empty_like(q)
+
         torch.cuda.synchronize()
         width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
         stats = blocked_qr.householder(work, new, n, rows, cols, width)
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
+
         torch.cuda.synchronize()
+
         bases.append(new)
         orders.append(order)
         last.append(dict(order=None, estimate=None, diagnostic_capture='disabled',
                          residual=None, orthogonality=None, validation='disabled',
                          backend='blocked_tp', sort_policy='stable_exact_keys_v1', qr_dispatch=stats))
+
     for side, order in enumerate(orders):
         variance = permute_state(b, variance, order, side)
+
     b.state['Q'] = bases
     b.last_refresh = last
+
     return variance
 
 
 class DistributedSOAP(torch.optim.Optimizer):
-    """PyTorch optimizer for sharded matrices and replicated vectors.
+    """FP32 SOAP for row- and column-sharded TP matrices.
 
-    layouts[param] = (global_shape, axis), with axis=0/1 for matrices or None
-    for vectors. Torch WORLD and MPI must match, including parameter order.
-    Vector gradients must already be averaged across ranks. Checkpoints are
-    rank-local and require the same layouts; save model weights separately.
+    `self.state[p]` owns Adam moments/step; `self._bootstraps[p]` owns
+    Gram statistics, eigenbases, and the reusable rotation executor.
+    layouts[param] = (global_shape, axis), with axis 0 or 1.
+    Torch WORLD and MPI ranks must match, including parameter order.
+    Checkpoints are rank-local; save model weights separately.
     """
 
     def __init__(
@@ -462,6 +492,11 @@ class DistributedSOAP(torch.optim.Optimizer):
                         group['process_grid'], torch.float32, solver=1, groups=self._groups,
                         precision=group['precision'])
         b.streams = self._streams
+
+        # Per-parameter runtime, kept outside torch.optim.Optimizer.state.
+        b.rotation = None
+        b.scalar_cache = {}
+
         self._bootstraps[p] = b
         return b
 
@@ -487,24 +522,31 @@ class DistributedSOAP(torch.optim.Optimizer):
 
     def state_dict(self):
         packed = super().state_dict()
+
         parameters = [p for group in self.param_groups for p in group['params']]
         ids = [p for group in packed['param_groups'] for p in group['params']]
+
         packed['soap_layout'] = dict(rank=self.rank, world=self.world,
                                     layouts=[self.layouts[p] for p in parameters])
+
         for p, index in zip(parameters, ids):
             if p not in self.state or not self.state[p]:
                 continue
+
             state = self.state[p]
             # Do not serialize live MPI/ELPA handles, streams, events or rotations.
             # copy=True gives independent snapshots on CPU and GPU in one copy.
             local = dict(step=state['step'], M=state['M'].detach().to(device='cpu', copy=True),
                          V=state['V'].detach().to(device='cpu', copy=True))
+
             if p in self._bootstraps:
                 b = self._bootstraps[p]
                 local.update(block=b.block, grid=b.grid,
                              Q=[q.detach().to(device='cpu', copy=True) for q in b.state['Q']],
                              GG=[g.detach().to(device='cpu', copy=True) for g in b.grams])
+
             packed['state'][index] = local
+
         return packed
 
     @torch.no_grad()
@@ -513,21 +555,26 @@ class DistributedSOAP(torch.optim.Optimizer):
         metadata = dict(rank=self.rank, world=self.world, layouts=[self.layouts[p] for p in parameters])
         if packed.get('soap_layout') != metadata:
             raise ValueError('Checkpoint ownership/layout or parameter order mismatch')
+
         if self.state or self._bootstraps:
             raise ValueError('Restore into a fresh optimizer')
         if any(group.get('precision') != 'fp32' for group in packed['param_groups']):
             raise ValueError('Checkpoint must explicitly select precision=fp32')
+
         ids = [p for group in packed['param_groups'] for p in group['params']]
         if len(ids) != len(parameters):
             raise ValueError('Checkpoint parameter count mismatch')
+
         for p, index in zip(parameters, ids):
             saved = packed['state'].get(index)
             if not saved:
                 continue
+
             if not isinstance(saved['step'], int) or saved['step'] < 0:
                 raise ValueError('Invalid checkpoint step')
             if any(saved[k].dtype != torch.float32 or saved[k].shape != p.shape for k in ('M','V')):
                 raise ValueError('Checkpoint moments must match FP32 local ownership')
+
             if self.layouts[p][1] is not None:
                 shape, axis = self.layouts[p]
                 for n, q in zip(shape, saved['Q']):
@@ -537,24 +584,31 @@ class DistributedSOAP(torch.optim.Optimizer):
                         raise ValueError('Checkpoint bases must match FP32 local ownership')
                 if len(saved['Q']) != 2 or len(saved['GG']) != 2:
                     raise ValueError('Checkpoint requires both full-factor local states')
+
         super().load_state_dict(dict(state=packed['state'], param_groups=packed['param_groups']))
+
         for group in self.param_groups:
             for p in group['params']:
                 state = self.state.get(p)
                 if not state or self.layouts[p][1] is None:
                     continue
+
                 restored_group = (dict(group, block_size=state['block'])
                                   if group['block_size'] is None else group)
+
                 b = self._bootstrap(p, restored_group)
                 if state.pop('block') != b.block or tuple(state.pop('grid')) != b.grid:
                     raise ValueError('Checkpoint Gram block/grid mismatch')
+
                 for target, value in zip(b.grams, state.pop('GG')):
                     if value.dtype != torch.float32 or value.shape != target.shape:
                         raise ValueError('Checkpoint Grams must match FP32 BC ownership')
                     target.copy_(value)
+
                 b.state.update(Q=state.pop('Q'), ready=True)
-                state.update(rotation=TPRotation(*b.state['Q'], b.shape, b.axis, group['rotation_width']),
-                             done=torch.cuda.Event())
+                b.rotation = TPRotation(
+                    *b.state['Q'], b.shape, b.axis, group['rotation_width']
+                )
 
     def close(self):
         for b in self._bootstraps.values():
