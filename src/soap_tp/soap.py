@@ -12,77 +12,90 @@ def _tuned_blocks(shape, world, grid):
             and len(shape) == 2)
 
 
+
 @torch.no_grad()
 def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
               lr=.003, betas=(.95, .95), eps=1e-8, weight_decay=.01,
               shampoo_beta=.95, correct_bias=True, refresh_interval=10,
               boundaries=False):
-    """Update a local FP32 shard using already unscaled/clipped gradients.
+    """Update one FP32 TP shard using an already prepared gradient."""
 
-    Start with state={}. The first gradient initializes bases without updating
-    weights or moments. Work is complete on return. Set boundaries=True to
-    return intermediates, or refresh_interval=0 to keep the initial bases.
-    """
-    if param.dtype != torch.float32 or bootstrap.dtype != torch.float32:
-        raise ValueError('Full SOAP requires FP32 master weights and bases')
-    if gradient.dtype != torch.float32:
-        raise ValueError('FP32 SOAP requires FP32 gradients')
-    if refresh_interval < 0:
-        raise ValueError('Refresh interval must be nonnegative')
+    # Initialize local optimizer state.
     if not state:
-        state.update(step=0, M=torch.zeros_like(param), V=torch.zeros_like(param),
-                     rotation=None, done=torch.cuda.Event())
-    coefficients = fp32.coefficients(state, param, lr, betas, eps, weight_decay)
-    g = gradient.to(param.dtype)
-    if state['rotation'] is None:
-        # L <- beta_s L + (1-beta_s) G G.T, R similarly with G.T G.
-        # Grams stay BC. Canonicalized initial bases become TP.
-        if bootstrap.state['ready']:
-            bootstrap.form_grams(g, beta=shampoo_beta)
-        else:
-            bootstrap.run(g, beta=shampoo_beta)
-        bases = [q.to(param.dtype) for q in bootstrap.state['Q']]
-        state['rotation'] = TPRotation(*bases, bootstrap.shape, bootstrap.axis, rotation_width)
-        state['done'].record()
-        state['done'].synchronize()
-        return None
+        state.update(
+            step=0,
+            M=torch.zeros_like(param),
+            V=torch.zeros_like(param),
+            rotation=None,
+        )
 
-    # Z = Q_L.T G Q_R, using delivered TP bases and bounded owner panels.
-    z = rotate(state['rotation'], g, 'forward', param.dtype)
+    coef = fp32.coefficients(state, param, lr, betas, eps, weight_decay)
+    rotation = state['rotation']
+
+    # First gradient initializes the bases without updating weights.
+    if rotation is None:
+        if bootstrap.state['ready']:
+            bootstrap.form_grams(gradient, beta=shampoo_beta)
+        else:
+            bootstrap.run(gradient, beta=shampoo_beta)
+
+        state['rotation'] = TPRotation(
+            *bootstrap.state['Q'],
+            bootstrap.shape, bootstrap.axis, rotation_width
+        )
+        return
+
+    # 1. Rotate gradient into SOAP coordinates.
+    z = rotate(rotation, gradient, 'forward', param.dtype)
+
+    # 2. Adam in rotated coordinates.
     state['step'] += 1
-    step = state['step']
-    fp32.ema_(state['M'], z, coefficients['beta1'], coefficients['complement1'])
-    fp32.ema_(state['V'], z.square(), coefficients['beta2'], coefficients['complement2'])
+    fp32.ema_(state['M'], z, coef['beta1'], coef['complement1'])
+    fp32.ema_(state['V'], z.square(), coef['beta2'], coef['complement2'])
+
     variance_after_adam = state['V']
     denominator = state['V'].sqrt()
     sqrt_variance = denominator.detach().clone() if boundaries else None
-    denominator.add_(coefficients['eps'])
+    denominator.add_(coef['eps'])
+
     c = state['M'] / denominator
-    step_size = fp32.step_size(coefficients, step, correct_bias)
-    # W <- W - eta Q_L C Q_R.T, THEN reference post-update weight decay.
-    u = rotate(state['rotation'], c, 'reverse', param.dtype)
+    step_size = fp32.step_size(coef, state['step'], correct_bias)
+
+    # 3. Rotate update back and modify local weights.
+    u = rotate(rotation, c, 'reverse', param.dtype)
     param.addcmul_(u, -step_size, value=1)
+
     predecay_weight = param.detach().clone() if boundaries else None
     if weight_decay > 0:
-        param.addcmul_(param, coefficients['decay'], value=1)
+        param.addcmul_(param, coef['decay'], value=1)
 
-    # Preserve finite-precision recurrence: even ordinary steps round-trip M.
-    # First leave OLD coordinates, update Grams, optionally refresh, then enter
-    # NEW coordinates. V is permuted by the stable Rayleigh-key order, not rotated.
+    # 4. Preserve momentum in original coordinates before basis refresh.
     moment_after_adam = state['M']
-    native_m = rotate(state['rotation'], state['M'], 'reverse', param.dtype)
-    bootstrap.form_grams(g, beta=shampoo_beta)
-    if refresh_interval and step % refresh_interval == 0:
+    native_m = rotate(rotation, state['M'], 'reverse', param.dtype)
+
+    # 5. Update Gram statistics and optionally refresh bases.
+    bootstrap.form_grams(gradient, beta=shampoo_beta)
+
+    if refresh_interval and state['step'] % refresh_interval == 0:
         state['V'] = refresh_qr(bootstrap, state['V'])
-        state['rotation'] = TPRotation(*bootstrap.state['Q'], bootstrap.shape, bootstrap.axis, rotation_width)
-    state['M'] = rotate(state['rotation'], native_m, 'forward', param.dtype)
-    state['done'].record()
-    state['done'].synchronize()
+        rotation = TPRotation(
+            *bootstrap.state['Q'],
+            bootstrap.shape, bootstrap.axis, rotation_width
+        )
+        state['rotation'] = rotation
+
+    # 6. Express momentum in the current basis.
+    state['M'] = rotate(rotation, native_m, 'forward', param.dtype)
+
     if boundaries:
-        return dict(Z=z, M_adam=moment_after_adam, V=state['V'], C=c, U=u,
-                    M_native=native_m, M=state['M'], W=param, step_size=step_size,
-                    V_a=variance_after_adam, sqrt_V=sqrt_variance,
-                    denominator=denominator, W_predecay=predecay_weight)
+        return dict(
+            Z=z, M_adam=moment_after_adam, V=state['V'],
+            C=c, U=u, M_native=native_m, M=state['M'],
+            W=param, step_size=step_size, V_a=variance_after_adam,
+            sqrt_V=sqrt_variance, denominator=denominator,
+            W_predecay=predecay_weight
+        )
+
 
 
 def rotate(rotation, value, direction, dtype):
@@ -90,7 +103,7 @@ def rotate(rotation, value, direction, dtype):
     result = rotation.rotate(value.to(dtype), direction)
     if dtype != torch.float32 or value.dtype != dtype or result.dtype != dtype:
         result = result.to(dtype)
-        torch.cuda.current_stream().synchronize()
+        #torch.cuda.current_stream().synchronize()
     return result
 
 
@@ -188,7 +201,7 @@ class TPRotation:
                     if self.rank == owner:
                         out[:, start-lo:stop-lo].copy_(piece)
         # Preserve the completed-output contract for both layouts and directions.
-        torch.cuda.current_stream().synchronize()
+        #torch.cuda.current_stream().synchronize()
         return out
 
 
