@@ -488,14 +488,12 @@ class DistributedSOAP(torch.optim.Optimizer):
         block = group['block_size'] or (
             min(512, min(shape)//4) if _tuned_blocks(shape, self.world, group['process_grid'])
             else 32 if min(shape) >= 128 else 8)
-        b = TPBootstrap(shape, axis, self.library, self.comm, block,
-                        group['process_grid'], torch.float32, solver=1, groups=self._groups,
-                        precision=group['precision'])
-        b.streams = self._streams
-
-        # Per-parameter runtime, kept outside torch.optim.Optimizer.state.
-        b.rotation = None
-        b.scalar_cache = {}
+        b = TPBootstrap(
+            shape, axis, self.library, self.comm, block,
+            group['process_grid'], torch.float32, solver=1,
+            groups=self._groups, precision=group['precision'],
+            streams=self._streams
+        )
 
         self._bootstraps[p] = b
         return b
