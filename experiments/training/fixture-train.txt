@@ -1,0 +1,2 @@
+SMOKE FIXTURE ONLY. This is not a research dataset or evidence of model quality.
+The small red boat crossed the quiet lake before sunrise. A teacher wrote a short example on the board. Researchers compare optimizers using fixed data and the same loss definition. Each measurement records the number of updates and elapsed time. Training examples must be separate from evaluation examples. The careful observer checks the result rather than trusting a label.

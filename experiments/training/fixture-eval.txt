@@ -1,0 +1,2 @@
+SMOKE FIXTURE ONLY. This held-out text is only for exercising the training harness.
+A green bicycle stood beside the library in the afternoon. Students read books about rivers, mountains, and distant stars. A reproducible experiment keeps evaluation tokens fixed while changing one optimizer. The reported loss is the mean negative log likelihood of the next token. A bounded smoke check is not a training campaign and does not establish research quality.
