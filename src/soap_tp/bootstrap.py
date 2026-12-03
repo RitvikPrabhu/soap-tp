@@ -45,38 +45,6 @@ def indices(n, block, grid, rank):
             block_cyclic_indices(n, block, rank % grid[1], grid[1]))
 
 
-def permute_columns_(q, n, order, block, grid):
-    """Route whole eigenvector columns; row ownership never changes."""
-    # `order` comes from stable argsort of all-reduced Rayleigh values.
-    order = order.detach().cpu().tolist()
-    rank, world = dist.get_rank(), dist.get_world_size()
-    rows, cols = indices(n, block, grid, rank)
-    positions = {column: i for i, column in enumerate(cols)}
-    process_row, process_col = divmod(rank, grid[1])
-    parts, input_splits, output_splits, destinations = [], [], [], []
-    for peer in range(world):
-        peer_row, peer_col = divmod(peer, grid[1])
-        peer_cols = block_cyclic_indices(n, block, peer_col, grid[1])
-        send = [positions[order[j]] for j in peer_cols
-                if peer_row == process_row and order[j]//block % grid[1] == process_col]
-        receive = [i for i, j in enumerate(cols)
-                   if peer_row == process_row and order[j]//block % grid[1] == peer_col]
-        parts.append(q[:len(rows), send].T.contiguous().flatten())
-        input_splits.append(len(rows)*len(send))
-        output_splits.append(len(rows)*len(receive))
-        destinations.append(receive)
-    send_buffer = torch.cat(parts)
-    receive_buffer = q.new_empty(sum(output_splits))
-    dist.all_to_all_single(receive_buffer, send_buffer,
-                           output_split_sizes=output_splits, input_split_sizes=input_splits)
-    offset = 0
-    for size, columns in zip(output_splits, destinations):
-        if size:
-            q[:len(rows), columns] = receive_buffer[offset:offset+size].view(-1, len(rows)).T
-        offset += size
-    return q
-
-
 # --- FP32 scaling used before native ELPA -----------------------------------
 
 
@@ -212,12 +180,6 @@ class ELPA:
                 if value.value != expected:
                     raise RuntimeError(f"ELPA option {key}: {value.value} != {expected}")
 
-            for key in ("use_ccl",):
-                value = C.c_int()
-                self.lib.elpa_get_integer(handle, key.encode(), C.byref(value), C.byref(error))
-                self.check(error.value, "get " + key)
-                options[key] = value.value
-
             q = torch.empty_like(work)
             values = torch.empty(n, dtype=torch.float32, device=work.device)
 
@@ -229,11 +191,6 @@ class ELPA:
             )
             self.check(error.value, "elpa_eigenvectors_float")
             torch.cuda.synchronize()
-
-            options.update(
-                precision="torch.float32", entry_point="elpa_eigenvectors_float",
-                output_precision="torch.float32", eigenvalue_precision="torch.float32"
-            )
 
             if timings and comm.rank == 0:
                 self.lib.elpa_print_times(handle, b"elpa_solve_evp_real_1stage_single")
@@ -284,7 +241,7 @@ class TPBootstrap:
 
         self.shape, self.axis, self.block, self.grid = tuple(shape), shard_dim, block, grid
         self.rank, self.world, self.comm = comm.rank, comm.size, comm
-        self.dtype, self.precision = torch.float32, 'fp32'
+        self.dtype = torch.float32
         self.solver = ELPA(library)
 
         # All ranks participate in both Gram communication sequences.
@@ -471,35 +428,6 @@ class TPBootstrap:
 
         return self.grams
 
-    # Initial bases: normalize Gram -> ELPA -> sort -> BC-to-TP delivery.
-    def product(self, a, q, n):
-        """BC Gram-times-BC eigenbasis product for Rayleigh ordering.
-
-        Uses n-by-block temporary panels, never a full replicated basis.
-        """
-        out = allocate(n, self.block, self.grid, torch.float32)
-        rows, cols = indices(n, self.block, self.grid, self.rank)
-        rr = torch.tensor(rows, device=q.device)
-        cc = torch.tensor(cols, device=q.device)
-
-        for start in range(0, n, self.block):
-            width = min(self.block, n - start)
-            owned = [j for j, col in enumerate(cols) if start <= col < start + width]
-            positions = cc[owned] - start
-
-            # Assemble one panel of Q, then sum contributions to A @ panel.
-            panel = torch.zeros((n, width), dtype=torch.float32, device=q.device)
-            panel[rr[:, None], positions[None, :]] = q[:, owned]
-            dist.all_reduce(panel)
-
-            partial = torch.zeros_like(panel)
-            partial[rr] = a @ panel[cc]
-            dist.all_reduce(partial)
-
-            out[:, owned] = partial[rr[:, None], positions[None, :]]
-
-        return out
-
     def normalized_input(self, s):
         """Prepare a scaled, negative BC Gram for ascending-order FP32 ELPA."""
         if s.dtype != torch.float32:
@@ -545,32 +473,16 @@ class TPBootstrap:
             offset += size
         return output
 
-    def finish_basis(self, s, q, n, exponent):
-        """Order ELPA eigenvectors using original-Gram FP32 Rayleigh values.
-
-        ELPA input was negated/scaled; original-Gram estimates retain the
-        expected ordering, independent of native eigenvalue scaling.
-        """
-        aq = self.product(s, q, n)
-        _, cols = indices(n, self.block, self.grid, self.rank)
-        estimates = torch.zeros((2, n), dtype=self.dtype, device="cuda")
-        estimates[0, list(cols)] = (q*aq).sum(0)
-        estimates[1, list(cols)] = q.square().sum(0)
-        dist.all_reduce(estimates)
-        values = estimates[0]/estimates[1]
-        # Stable exact ordering: eigenvectors remain block-cyclic until delivery.
-        order = torch.argsort(values, descending=True, stable=True)
-        permute_columns_(q, n, order, self.block, self.grid)
-        values = values[order]
-        return q, values, dict(validation='disabled', exponent=exponent)
-
     def eigenbasis(self, s, n, native_timings=False):
-        work, exponent = self.normalized_input(s)
-        q, values, options = self.solver.solve(work, n, self.block, self.grid, self.comm, native_timings)
-        del work
-        q, values, report = self.finish_basis(s, q, n, exponent)
-        report.update(native_options=options, input_exponent=exponent, precision=self.precision)
-        return q, values, report
+        """Return ELPA eigenvectors in BC layout, already in desired order.
+
+        ELPA returns ascending eigenvalues for the negated Gram input,
+        giving descending order for the original positive Gram.
+        """
+        work, _ = self.normalized_input(s)
+        q, _, _ = self.solver.solve(work, n, self.block, self.grid,
+                                    self.comm, native_timings)
+        return q
 
     def run(self, gradient, beta=.95):
         """First gradient only: initialize Grams, eigensolve, deliver TP Q.
@@ -580,13 +492,11 @@ class TPBootstrap:
         if self.state["ready"]:
             raise RuntimeError("Bootstrap is single-use; recurring SOAP is outside this component")
         self.form_grams(gradient, beta)
-        outputs, diagnostics, values = [], [], []
-        deliveries = []
+        outputs, deliveries = [], []
+
         for s, n in zip(self.grams, self.shape):
-            # ELPA returns a BC basis, then delivery converts it to TP.
-            q, w, report = self.eigenbasis(s, n)
-            diagnostics.append(report)
-            values.append(w)
+            # ELPA returns a BC basis; delivery converts it to TP.
+            q = self.eigenbasis(s, n)
             ready = torch.cuda.Event()
             ready.record()
             self.delivery_stream.wait_event(ready)
@@ -600,8 +510,7 @@ class TPBootstrap:
         for end in deliveries:
             end.synchronize()
 
-        self.state.update(Q=outputs, eigenvalues=values, ready=True)
-        self.last_bootstrap = diagnostics
+        self.state.update(Q=outputs, ready=True)
         return self.state
 
     def close(self):
@@ -609,4 +518,3 @@ class TPBootstrap:
             for group in self.groups:
                 dist.destroy_process_group(group)
         self.solver.close()
-
