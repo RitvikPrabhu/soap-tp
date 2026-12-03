@@ -26,6 +26,13 @@ python -m pip install --no-binary=mpi4py mpi4py==4.1.2
 python -m pip install --no-deps .
 ```
 
+For an existing clone, initialize the pinned native-library and reference
+submodules before setup (do not use `--remote`, which follows upstream branches):
+
+```bash
+git submodule update --init --recursive
+```
+
 To include the Qwen3 applications in repository setup, follow
 [Applications: Qwen3](#applications-qwen3) after installing this runtime.
 On Frontier, put new environments/builds in your writable Orion scratch space
@@ -164,12 +171,12 @@ BF16 inference check does not establish SOAP/Qwen training compatibility.
 ## Research training: Qwen3 with Megatron
 
 `experiments/training/` is a bounded, pretrained causal-language-model training
-harness. It constructs the provisioned Canzona snapshot's **Megatron-Core
+harness. It constructs the pinned Canzona submodule's **Megatron-Core
 `GPTModel`**, using its local column/row-parallel layers, GQA attention,
 vocabulary-parallel cross entropy and Torch RMSNorm. It does not use a
 Transformers model for training. Transformers provides tokenization and an
-optional independent pretrained-logit smoke oracle only. All upstream snapshots
-remain unchanged; adapters live in the harness.
+optional independent pretrained-logit smoke oracle only. All upstream submodules
+remain unmodified; adapters live in the harness.
 
 The loader preserves Qwen3's explicit 128-wide heads (including 0.6B's query
 width of 2048 despite hidden size 1024), grouped QKV packing, per-head Q/K
@@ -355,8 +362,8 @@ layout checks remain active.
 
 ## Upstream references
 
-`experiments/reference/` contains complete, unmodified upstream source snapshots, including
-their licenses, documentation and package context (not submodules):
+`experiments/reference/` contains three pinned Git submodules. Their initialized
+checkouts include the original sources, licenses, documentation and package context:
 
 | Directory | Origin | Exact revision |
 | --- | --- | --- |
@@ -364,11 +371,26 @@ their licenses, documentation and package context (not submodules):
 | `experiments/reference/Megatron-Canzona` | [liangyuwang/Megatron-Canzona](https://github.com/liangyuwang/Megatron-Canzona) | `a892689c51f5e6cfce29340e7fc3f5fcaed5672a` |
 | `experiments/reference/Emerging-Optimizers` | [NVIDIA-NeMo/Emerging-Optimizers, v0.5.0](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/tree/v0.5.0) | `78d0548380adb01fcb62455dff0586c5b7a4a32e` |
 
-`experiments/reference/sources.json` records origins and SHA-256 of every upstream file.
+The parent repository tracks three gitlinks, not copies of the upstream files.
+`experiments/reference/sources.json` records their canonical URLs, exact revisions
+and license paths; Git identifies the source trees at those revisions. Clone
+with `--recurse-submodules`, or initialize an existing clone with
+`git submodule update --init --recursive`. These commands also preserve the
+existing pinned native-library submodules under `third_party/`.
+
+Check the reference gitlinks, checkout revisions, URLs, licenses and clean source
+without changing environments or downloading models:
+
+```bash
+.venv/bin/python experiments/reference/check_sources.py
+```
+
+Reference and training setup run this check before creating an environment;
+uninitialized, wrong-pin or dirty sources fail rather than being updated silently.
 NVIDIA's versioned `legacy_soap/tp_rekls.py` matches the
 [requested documentation source](https://docs.nvidia.com/nemo/emerging-optimizers/0.5.0/_modules/emerging_optimizers/legacy_soap/tp_rekls.html)
 after removing Sphinx links and blank lines. Local helpers sit directly under
-`experiments/reference/`, outside all three snapshots.
+`experiments/reference/`, outside all three submodules.
 
 From the repository root, prepare a **new** reference environment on the login
 node (single-core installation; no experiments there):
@@ -380,8 +402,8 @@ taskset -c 0 nice -n 19 bash experiments/reference/setup.sh "$refenv"
 
 That environment is already prepared at the path above for `ritvikp`; do not
 rerun setup there. Choose a different, nonexistent path to recreate it.
-Its `reference-sources.pth` now points to `experiments/reference/`; no environment
-reinstallation or old top-level compatibility links are needed after the move.
+Existing `reference-sources.pth` and training `.pth` mappings keep the same local
+source paths; no environment reinstallation is needed for the submodule conversion.
 Setup adds read-only paths to the verified `.venv`'s packages and these source
 trees; it installs only small reference dependencies in the new environment,
 including NumPy 1.26.4 for Canzona. It never installs into `.venv` or changes

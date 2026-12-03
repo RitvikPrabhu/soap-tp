@@ -1,4 +1,5 @@
 """Official HF Qwen3 weights in Megatron-Core's unfused local GPT implementation."""
+
 import json
 from pathlib import Path
 
@@ -19,9 +20,11 @@ def load_qwen(path, seed):
     assert c["model_type"] == "qwen3" and c["hidden_act"] == "silu"
     assert not c.get("use_sliding_window") and c.get("rope_scaling") is None
     assert not c["attention_bias"], "Only the provisioned dense Qwen3 configs are supported"
+
     tp, rank = ps.get_tensor_model_parallel_world_size(), ps.get_tensor_model_parallel_rank()
     for n in (c["num_attention_heads"], c["num_key_value_heads"], c["intermediate_size"], c["vocab_size"]):
         assert n % tp == 0, f"Qwen3 dimension {n} is not divisible by TP={tp}"
+
     torch.manual_seed(seed)
     model_parallel_cuda_manual_seed(seed)
     config = TransformerConfig(
@@ -45,6 +48,7 @@ def load_qwen(path, seed):
         share_embeddings_and_output_weights=c["tie_word_embeddings"],
         position_embedding_type="rope", rotary_base=c["rope_theta"], parallel_output=True,
     ).cuda().float()
+
     # Megatron assigns these attributes inside random initialization, which we skip.
     # Recover ownership from the actual layer classes, not parameter-name guesses.
     for module in model.modules():
@@ -52,6 +56,7 @@ def load_qwen(path, seed):
             module.weight.tensor_model_parallel = True
             module.weight.partition_dim = 1 if isinstance(module, RowParallelLinear) else 0
             module.weight.partition_stride = 1
+
     files = {}
     for file in sorted(path.glob("*.safetensors")):
         with safe_open(file, framework="pt", device="cpu") as reader:
@@ -85,6 +90,7 @@ def load_qwen(path, seed):
     else:
         put("output_layer.weight", shard(read("lm_head.weight"), 0))
     put("decoder.final_layernorm.weight", read("model.norm.weight"))
+
     d, groups = c["head_dim"], c["num_key_value_heads"]
     q_per_group = c["num_attention_heads"] // groups
     for i in range(c["num_hidden_layers"]):
@@ -94,6 +100,7 @@ def load_qwen(path, seed):
                          ("self_attn.q_norm.weight", "self_attention.q_layernorm.weight"),
                          ("self_attn.k_norm.weight", "self_attention.k_layernorm.weight")):
             put(mg + dst, read(hf + src))
+
         # Megatron packs [queries in group, key, value] for each KV group.
         q = read(hf + "self_attn.q_proj.weight").reshape(groups, q_per_group*d, -1)
         k = read(hf + "self_attn.k_proj.weight").reshape(groups, d, -1)
@@ -101,11 +108,13 @@ def load_qwen(path, seed):
         qkv = torch.cat((q, k, v), dim=1).reshape(-1, c["hidden_size"])
         put(mg + "self_attention.linear_qkv.weight", shard(qkv, 0))
         put(mg + "self_attention.linear_proj.weight", shard(read(hf + "self_attn.o_proj.weight"), 1))
+
         # Each rank needs both its gate and up shard, not a chunk of [all gate; all up].
         gate, up = (shard(read(hf + "mlp." + key + ".weight"), 0)
                     for key in ("gate_proj", "up_proj"))
         put(mg + "mlp.linear_fc1.weight", torch.cat((gate, up), dim=0))
         put(mg + "mlp.linear_fc2.weight", shard(read(hf + "mlp.down_proj.weight"), 1))
+
     assert loaded == set(dict(model.named_parameters())), set(dict(model.named_parameters())) - loaded
     assert used == set(files), set(files) - used
     return model, c
@@ -119,12 +128,14 @@ def parameter_layouts(model, tp):
         shape = list(p.shape)
         if axis is not None:
             shape[axis] *= tp
+
         if p.ndim == 2 and name.startswith("decoder.layers."):
             assert axis in (0, 1) and getattr(p, "partition_stride", 1) == 1, name
             matrices.append(p)
             layouts[p] = (tuple(shape), axis)
         else:
             auxiliary.append(p)
+
         metadata.append(dict(name=name, local_shape=list(p.shape), global_shape=shape,
                              partition_dim=axis, matrix_optimizer=p in layouts))
     return matrices, auxiliary, layouts, metadata

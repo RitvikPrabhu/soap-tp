@@ -7,3 +7,12 @@
 [submodule "third_party/scalapack"]
 	path = third_party/scalapack
 	url = https://github.com/Reference-ScaLAPACK/scalapack.git
+[submodule "experiments/reference/SOAP"]
+	path = experiments/reference/SOAP
+	url = https://github.com/nikhilvyas/SOAP
+[submodule "experiments/reference/Megatron-Canzona"]
+	path = experiments/reference/Megatron-Canzona
+	url = https://github.com/liangyuwang/Megatron-Canzona
+[submodule "experiments/reference/Emerging-Optimizers"]
+	path = experiments/reference/Emerging-Optimizers
+	url = https://github.com/NVIDIA-NeMo/Emerging-Optimizers

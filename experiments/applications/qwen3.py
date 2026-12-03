@@ -1,4 +1,5 @@
 """Provision official Qwen3 snapshots, verify offline, or run a bounded GPU forward."""
+
 import argparse
 import hashlib
 import importlib.metadata
@@ -31,6 +32,7 @@ def verify(path, source):
     assert config.model_type == "qwen3"
     assert config.architectures == ["Qwen3ForCausalLM"]
     GenerationConfig.from_pretrained(path, local_files_only=True)
+
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
     ids = tokenizer.apply_chat_template(
         [{"role": "user", "content": "Hello, Qwen!"}],
@@ -38,6 +40,7 @@ def verify(path, source):
     )
     assert ids and max(ids) < config.vocab_size
     assert "Hello, Qwen!" in tokenizer.decode(ids)
+
     keys = {}
     elements = 0
     for file in sorted(path.glob("*.safetensors")):
@@ -50,6 +53,7 @@ def verify(path, source):
     index = path / "model.safetensors.index.json"
     if index.exists():
         assert keys == json.loads(index.read_text())["weight_map"]
+
     result = dict(source=source, tensors=len(keys), stored_elements=elements,
                   tokenizer_tokens=len(ids), verified_at=datetime.now(timezone.utc).isoformat())
     print(json.dumps(result), flush=True)
@@ -61,6 +65,7 @@ def provision(path, source):
 
     info = HfApi().model_info(source["repo_id"], revision=source["revision"], files_metadata=True)
     assert info.id == source["repo_id"] and info.sha == source["revision"]
+
     files = {}
     for file in info.siblings:
         name = file.rfilename
@@ -70,12 +75,14 @@ def provision(path, source):
     required = {"config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "LICENSE"}
     assert required <= files.keys()
     assert any(name.endswith(".safetensors") for name in files)
+
     missing = sum(max(0, f["size"] - ((path / name).stat().st_size if (path / name).exists() else 0))
                   for name, f in files.items())
     free = shutil.disk_usage(path.parent).free
     print(f"{source['repo_id']}: {missing / 2**30:.2f} GiB missing, {free / 2**30:.1f} GiB free", flush=True)
     if free < missing + 2 * 2**30:
         raise RuntimeError("Insufficient space for snapshot plus 2 GiB headroom; check site quota too")
+
     snapshot_download(source["repo_id"], revision=source["revision"], local_dir=path,
                       allow_patterns=list(files), max_workers=2)
     (path / "provision.json").write_text(json.dumps(dict(source=source, files=files), indent=2) + "\n")
@@ -97,11 +104,13 @@ def smoke(path, source):
     assert not any(loading[key] for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")), loading
     assert model.dtype == torch.bfloat16
     model.eval()
+
     inputs = tokenizer("The capital of France is", return_tensors="pt").to("cuda:0")
     with torch.inference_mode():
         output = model(**inputs, labels=inputs["input_ids"], use_cache=False)
     assert output.logits.shape == (*inputs["input_ids"].shape, model.config.vocab_size)
     assert torch.isfinite(output.logits).all() and torch.isfinite(output.loss)
+
     result = dict(source=source, seed=42, device=torch.cuda.get_device_name(0),
                   dtype=str(model.dtype), parameters=model.num_parameters(),
                   logits_shape=list(output.logits.shape), loss=output.loss.item(),
@@ -119,6 +128,7 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--models", choices=["0.6B", "8B", "both"], default="both")
     args = parser.parse_args()
+
     root = args.root.resolve()
     repo = Path(__file__).resolve().parents[2]
     for forbidden in (Path.home().resolve(), repo):
@@ -126,12 +136,14 @@ def main():
             parser.error("Choose storage outside home and the repository")
     if args.command == "provision" and os.environ.get("SLURM_JOB_ID"):
         parser.error("Provision on a login node, not a compute node")
+
     os.environ.update(HF_HOME=str(root / "cache/huggingface"),
                       XDG_CACHE_HOME=str(root / "cache"), HF_HUB_DISABLE_XET="1",
                       TOKENIZERS_PARALLELISM="false")
     sources = json.loads(Path(__file__).with_name("models.json").read_text())
     (root / "models").mkdir(parents=True, exist_ok=True)
     (root / "results").mkdir(exist_ok=True)
+
     for size, source in sources.items():
         if args.models not in ("both", size):
             continue

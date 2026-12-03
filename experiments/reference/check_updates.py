@@ -1,4 +1,5 @@
 """Tiny real updates; launch with two GPU ranks through experiments/reference/check.slurm."""
+
 import sys
 from datetime import timedelta
 
@@ -8,6 +9,7 @@ import torch.distributed as dist
 
 def main():
     implementation = sys.argv[1]
+
     torch.cuda.set_device(0)
     assert torch.version.hip, "These checks target the verified Frontier ROCm stack"
     assert torch.cuda.device_count() == 1, "Expose one distinct GPU per rank"
@@ -15,6 +17,7 @@ def main():
     dist.init_process_group("nccl", timeout=timedelta(seconds=120), device_id=torch.device("cuda", 0))
     rank, size = dist.get_rank(), dist.get_world_size()
     assert size == 2, "Run with exactly two ranks, one GPU visible to each"
+
     torch.manual_seed(42)
     device = torch.device("cuda", 0)
     initial = [torch.randn(8, 12, device=device), torch.randn(12, 8, device=device),
@@ -60,6 +63,7 @@ def main():
             for p, shard, target, axis in zip(full, local, targets, axes):
                 p.grad = p - target
                 shard.grad = p.grad.clone() if axis is None else p.grad.chunk(size, axis)[rank].contiguous()
+
             if implementation == "soap":
                 optimizer.step()
             else:
@@ -69,9 +73,11 @@ def main():
                     expected = p if axis is None else p.chunk(size, axis)[rank]
                     torch.testing.assert_close(shard, expected, atol=2e-5, rtol=2e-5)
                     max_error = max(max_error, (shard - expected).abs().max().item())
+
             if step == 0 and implementation in ("soap", "canzona"):
                 for p, start in zip(full, initial):
                     torch.testing.assert_close(p, start, atol=0, rtol=0)
+
         after = sum((p - target).square().sum().item() for p, target in zip(full, targets))
         assert after < before, (before, after)
         for p, start in zip(full, initial):
@@ -80,10 +86,12 @@ def main():
             for value in state.values():
                 if isinstance(value, torch.Tensor):
                     assert torch.isfinite(value).all()
+
     torch.cuda.synchronize()
     print(f"PASS {implementation} rank={rank}/{size} torch={torch.__version__} hip={torch.version.hip} "
           f"device={torch.cuda.get_device_name()} steps=5 loss={before:.8f}->{after:.8f} "
           f"max_shard_error={max_error:.8g}", flush=True)
+
     dist.barrier(device_ids=[0])
     if implementation == "canzona":
         parallel_state.destroy_model_parallel()
