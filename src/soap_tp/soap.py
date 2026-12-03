@@ -316,67 +316,129 @@ class DistributedSOAP(torch.optim.Optimizer):
     Vector gradients must already be averaged across ranks. Checkpoints are
     rank-local and require the same layouts; save model weights separately.
     """
-    def __init__(self, params, *, layouts, elpa_library=None, mpi_comm=None,
-                 tp_group=None, lr=.003, betas=(.95, .95), eps=1e-8,
-                 weight_decay=.01, shampoo_beta=.95, correct_bias=True,
-                 refresh_interval=10, rotation_width=512, block_size=None,
-                 process_grid=None, precision='fp32'):
-        if precision != 'fp32':
-            raise ValueError('DistributedSOAP supports precision=fp32 only; explicit FP64 support is bootstrap-only')
+
+    def __init__(
+        self, params, *, layouts, elpa_library=None, mpi_comm=None,
+        tp_group=None, lr=.003, betas=(.95, .95), eps=1e-8,
+        weight_decay=.01, shampoo_beta=.95, correct_bias=True,
+        refresh_interval=10, rotation_width=512, block_size=None,
+        process_grid=None, precision='fp32'
+    ):
+        # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
-            raise ValueError('Initialize matching Torch and MPI communicators first')
+            raise ValueError("Initialize Torch distributed first")
+
         if tp_group is not None and tp_group is not dist.group.WORLD:
-            raise ValueError('Only the matching Torch WORLD TP group is supported')
-        self.rank, self.world = dist.get_rank(), dist.get_world_size()
-        self.layouts = {p: (tuple(shape), axis) for p, (shape, axis) in layouts.items()}
-        self.library, self.comm = elpa_library, mpi_comm
-        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay,
-                        shampoo_beta=shampoo_beta, correct_bias=correct_bias,
-                        refresh_interval=refresh_interval, rotation_width=rotation_width,
-                        block_size=block_size, process_grid=process_grid, precision=precision)
+            raise ValueError("Only Torch WORLD is supported")
+
+        self.rank = dist.get_rank()
+        self.world = dist.get_world_size()
+
+        if self.world not in (2, 4, 8):
+            raise ValueError("TP-SOAP requires 2, 4, or 8 ranks")
+
+        if mpi_comm is None or (
+            mpi_comm.rank, mpi_comm.size
+        ) != (self.rank, self.world):
+            raise ValueError("Torch and MPI ranks must match")
+
+        if precision != 'fp32':
+            raise ValueError("TP-SOAP requires FP32")
+
+        if blocked_qr.panel_library is None:
+            raise RuntimeError("SOAP_BLOCKED_PANEL_LIBRARY is required")
+
+        # Store distributed configuration.
+        self.comm = mpi_comm
+        self.library = elpa_library
+        self.layouts = {
+            p: (tuple(shape), axis)
+            for p, (shape, axis) in layouts.items()
+        }
+
+        # Initialize the PyTorch optimizer.
+        defaults = dict(
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            shampoo_beta=shampoo_beta,
+            correct_bias=correct_bias,
+            refresh_interval=refresh_interval,
+            rotation_width=rotation_width,
+            block_size=block_size,
+            process_grid=process_grid,
+            precision=precision
+        )
         super().__init__(params, defaults)
-        parameters = [p for group in self.param_groups for p in group['params']]
+
+        parameters = [
+            p
+            for group in self.param_groups
+            for p in group['params']
+        ]
+
         if not parameters or set(parameters) != set(self.layouts):
-            raise ValueError('Every parameter requires exactly one explicit TP layout')
+            raise ValueError("Every parameter needs a TP layout")
+
         if len({p.device for p in parameters}) != 1:
-            raise ValueError('Parameters must share one device')
-        self._bootstraps = {}
-        self._groups = []
-        self.last_step = {}
-        self._clip_configuration = None
-        matrices = False
+            raise ValueError("Parameters must share one GPU")
+
+        # Validate once, not on every optimization step.
         for group in self.param_groups:
             if group['precision'] != 'fp32':
-                raise ValueError('DistributedSOAP parameter groups require precision=fp32')
-            if (group['lr'] < 0 or group['eps'] < 0 or group['weight_decay'] < 0
-                    or any(not 0 <= b < 1 for b in group['betas'])
-                    or not 0 <= group['shampoo_beta'] < 1 or group['refresh_interval'] < 1):
-                raise ValueError('Invalid SOAP hyperparameters')
+                raise ValueError("Only FP32 parameter groups supported")
+
+            if (
+                group['lr'] < 0
+                or group['eps'] < 0
+                or group['weight_decay'] < 0
+                or any(not 0 <= b < 1 for b in group['betas'])
+                or not 0 <= group['shampoo_beta'] < 1
+                or group['refresh_interval'] < 1
+            ):
+                raise ValueError("Invalid SOAP hyperparameters")
+
             for p in group['params']:
                 shape, axis = self.layouts[p]
-                if p.dtype != torch.float32:
-                    raise ValueError('SOAP requires FP32 master parameters')
-                if axis is None:
-                    if len(shape) != 1 or tuple(p.shape) != shape:
-                        raise ValueError('Only replicated vectors may omit a TP axis')
-                    continue
+
                 if len(shape) != 2 or axis not in (0, 1):
-                    raise ValueError('Matrix layout requires a global shape and TP axis 0/1')
+                    raise ValueError(
+                        "Only row/column-sharded matrices supported"
+                    )
+
+                if not p.is_cuda or p.dtype != torch.float32:
+                    raise ValueError("Expected FP32 GPU matrix")
+
                 lo, hi = interval(shape[axis], self.rank, self.world)
-                expected = list(shape); expected[axis] = hi-lo
-                if not p.is_cuda or list(p.shape) != expected:
-                    raise ValueError(('Expected FP32 native TP GPU matrix', expected))
+                expected = list(shape)
+                expected[axis] = hi - lo
+
+                if list(p.shape) != expected:
+                    raise ValueError(
+                        f"Expected local shape {expected}, got {list(p.shape)}"
+                    )
+
                 if not 0 < group['rotation_width'] < min(shape):
-                    raise ValueError('Rotation panels must be narrower than both dimensions')
-                matrices = True
-        if matrices:
-            if (mpi_comm is None or (mpi_comm.rank, mpi_comm.size) != (self.rank, self.world)
-                    or self.world not in (2, 4, 8)):
-                raise ValueError('Native matrix SOAP requires matching MPI WORLD with 2/4/8 ranks')
-            if blocked_qr.panel_library is None:
-                raise RuntimeError('SOAP_BLOCKED_PANEL_LIBRARY must select the qualified native kernel')
-            self._streams = [torch.cuda.Stream(), torch.cuda.Stream()]
-            self._groups = [dist.new_group(list(range(self.world))) for _ in range(2)]
+                    raise ValueError("Invalid rotation width")
+
+        # Persistent SOAP bootstrap state.
+        self._bootstraps = {}
+
+        # GPU streams for overlapping panel operations.
+        device = parameters[0].device
+        self._streams = [
+            torch.cuda.Stream(device=device),
+            torch.cuda.Stream(device=device)
+        ]
+
+        # Independent communication groups for pipelining.
+        ranks = list(range(self.world))
+        self._groups = [
+            dist.new_group(ranks)
+            for _ in range(2)
+        ]
+
 
     def _bootstrap(self, p, group):
         shape, axis = self.layouts[p]
@@ -391,82 +453,24 @@ class DistributedSOAP(torch.optim.Optimizer):
         return b
 
     @torch.no_grad()
-    def step(self, closure=None, *, grad_scale=1., clip_norm=1.):
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-        if not math.isfinite(grad_scale) or not math.isfinite(clip_norm) or grad_scale <= 0 or clip_norm <= 0:
-            raise ValueError('Scale and clipping norm must be positive')
-        parameters = [p for group in self.param_groups for p in group['params']]
-        device = parameters[0].device
-        # Count replicated vectors only once in the global clipping norm.
-        present = torch.tensor([p.grad is not None for p in parameters], device=device, dtype=torch.int32)
-        low, high = present.clone(), present.clone()
-        dist.all_reduce(low, op=dist.ReduceOp.MIN)
-        dist.all_reduce(high, op=dist.ReduceOp.MAX)
-        if not torch.equal(low, high):
-            raise ValueError('Missing-gradient participation differs between TP ranks')
-        fp32_gradients = torch.tensor(int(all(p.grad is None or p.grad.dtype == torch.float32 for p in parameters)), device=device)
-        dist.all_reduce(fp32_gradients, op=dist.ReduceOp.MIN)
-        if not fp32_gradients.item():
-            raise ValueError('FP32 SOAP requires FP32 gradients on every rank')
-        configuration = (grad_scale, clip_norm, device)
-        mutable = isinstance(grad_scale, torch.Tensor) or isinstance(clip_norm, torch.Tensor)
-        if mutable or self._clip_configuration != configuration:
-            self._clip_scalars = (fp32.scalar(grad_scale, parameters[0], positive=True),
-                                 fp32.scalar(clip_norm, parameters[0], positive=True),
-                                 fp32.scalar(1e-6, parameters[0]))
-            self._clip_configuration = None if mutable else configuration
-        scale, clip, norm_epsilon = self._clip_scalars
-        gradients = {p: p.grad.float()/scale for p in parameters if p.grad is not None}
-        squared = torch.zeros((), device=device, dtype=torch.float32)
-        for p, g in gradients.items():
-            replicated = self.layouts[p][1] is None
-            if replicated:
-                dist.all_reduce(g)
-                g.div_(self.world)
-            squared += g.square().sum()/(self.world if replicated else 1)
-        dist.all_reduce(squared)
-        if not torch.isfinite(squared):
-            self.last_step = dict(skipped=True, reason='nonfinite gradient norm')
-            return loss
-        norm = squared.sqrt()
-        coefficient = (clip/(norm+norm_epsilon)).clamp(max=1)
+    def step(self):
         for group in self.param_groups:
+            kwargs = {k: group[k] for k in (
+                'lr', 'betas', 'eps', 'weight_decay',
+                'shampoo_beta', 'correct_bias',
+                'refresh_interval', 'rotation_width'
+            )}
+
             for p in group['params']:
-                if p not in gradients:
-                    continue
-                # Division above owns this buffer; clipping must not mutate p.grad.
-                g = gradients[p].mul_(coefficient)
-                state = self.state[p]
-                if self.layouts[p][1] is None:
-                    # SOAP precondition_1d=False: ordinary Adam coordinates,
-                    # including the first-gradient skip and post-update decay.
-                    if not state:
-                        state.update(step=0, M=torch.zeros_like(p), V=torch.zeros_like(p))
-                        fp32.coefficients(state, p, group['lr'], group['betas'], group['eps'], group['weight_decay'])
-                        continue
-                    state['step'] += 1
-                    c = fp32.coefficients(state, p, group['lr'], group['betas'], group['eps'], group['weight_decay'])
-                    fp32.ema_(state['M'], g, c['beta1'], c['complement1'])
-                    fp32.ema_(state['V'], g.square(), c['beta2'], c['complement2'])
-                    step_size = fp32.step_size(c, state['step'], group['correct_bias'])
-                    p.addcmul_(state['M']/state['V'].sqrt().add_(c['eps']), -step_size, value=1)
-                    if group['weight_decay'] > 0:
-                        p.addcmul_(p, c['decay'], value=1)
-                else:
-                    b = self._bootstraps.get(p)
-                    if b is None:
-                        b = self._bootstrap(p, group)
-                    soap_step(p, g, state, bootstrap=b, **{k: group[k] for k in
-                              ('lr','betas','eps','weight_decay','shampoo_beta','correct_bias',
-                               'refresh_interval','rotation_width')})
-        # Diagnostic-only norm.item() transfer is intentionally disabled.
-        self.last_step = dict(skipped=False, gradient_norm=None, gradient_norm_status='not_copied',
-                             matrices=sum(self.layouts[p][1] is not None for p in gradients),
-                             vectors=sum(self.layouts[p][1] is None for p in gradients))
-        return loss
+                g = p.grad
+                if g is None or g.dtype != torch.float32:
+                    raise RuntimeError("TP-SOAP requires FP32 gradients for every shard")
+
+                bootstrap = self._bootstraps.get(p)
+                if bootstrap is None:
+                    bootstrap = self._bootstrap(p, group)
+
+                soap_step(p, g, self.state[p], bootstrap=bootstrap, **kwargs)
 
     def state_dict(self):
         packed = super().state_dict()
