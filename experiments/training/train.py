@@ -255,16 +255,12 @@ def main():
             (objective / a.accumulation_steps).backward()
             train_loss += objective.item() / a.accumulation_steps
 
+        # FP32 backward has no loss scaling. Sum TP head contributions and check/clip
+        # all gradients once here; native step() consumes them without preprocessing.
         norm = synchronize_and_clip(model, a.clip_norm)
         # Canzona's direct optimizer API relies on the caller disabling autograd.
         with torch.no_grad():
-            if a.optimizer == "native":
-                # Already clipped globally, including the shared AdamW parameters.
-                optimizer.step(clip_norm=torch.finfo(torch.float32).max)
-                if optimizer.last_step["skipped"]:
-                    raise FloatingPointError(str(optimizer.last_step))
-            else:
-                optimizer.step()
+            optimizer.step()
             adam.step()
         step += 1
 
