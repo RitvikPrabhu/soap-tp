@@ -15,7 +15,7 @@ def _tuned_blocks(shape, world, grid):
 def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
               lr=.003, betas=(.95, .95), eps=1e-8, weight_decay=.01,
               shampoo_beta=.95, correct_bias=True, refresh_interval=10,
-              boundaries=False):
+              boundaries=False, rank_ceiling=None):
     """Update one FP32 TP shard using an already prepared gradient.
 
     Persistent Adam moments live in `state`. Distributed Gram statistics,
@@ -38,10 +38,7 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
 
     # First gradient initializes the bases without updating weights.
     if rotation is None:
-        if bootstrap.state['ready']:
-            bootstrap.form_grams(gradient, beta=shampoo_beta)
-        else:
-            bootstrap.run(gradient, beta=shampoo_beta)
+        bootstrap.run(gradient, beta=shampoo_beta, rank_ceiling=rank_ceiling)
 
         bootstrap.rotation = TPRotation(
             *bootstrap.state['Q'],
@@ -365,7 +362,8 @@ class DistributedSOAP(torch.optim.Optimizer):
         tp_group=None, lr=.003, betas=(.95, .95), eps=1e-8,
         weight_decay=.01, shampoo_beta=.95, correct_bias=True,
         refresh_interval=10, rotation_width=512, block_size=None,
-        process_grid=None, precision='fp32'
+        process_grid=None, precision='fp32',
+        rank_reduction=False, coupled_gram=False
     ):
         # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
@@ -411,7 +409,9 @@ class DistributedSOAP(torch.optim.Optimizer):
             rotation_width=rotation_width,
             block_size=block_size,
             process_grid=process_grid,
-            precision=precision
+            precision=precision,
+            rank_reduction=rank_reduction,
+            coupled_gram=coupled_gram
         )
         super().__init__(params, defaults)
 
@@ -492,14 +492,21 @@ class DistributedSOAP(torch.optim.Optimizer):
             shape, axis, self.library, self.comm, block,
             group['process_grid'], torch.float32, solver=1,
             groups=self._groups, precision=group['precision'],
-            streams=self._streams
+            streams=self._streams,
+            rank_reduction=group.get('rank_reduction', False),
+            coupled_gram=group.get('coupled_gram', False)
         )
 
         self._bootstraps[p] = b
         return b
 
     @torch.no_grad()
-    def step(self):
+    def step(self, *, rank_ceilings=None):
+        """Optional parameter -> verified initial-gradient rank ceiling mapping.
+
+        The adapter must supply the bound on every rank consistently. No token
+        count is inferred from TP shard dimensions or from a gradient's values.
+        """
         for group in self.param_groups:
             kwargs = {k: group[k] for k in (
                 'lr', 'betas', 'eps', 'weight_decay',
@@ -516,7 +523,10 @@ class DistributedSOAP(torch.optim.Optimizer):
                 if bootstrap is None:
                     bootstrap = self._bootstrap(p, group)
 
-                soap_step(p, g, self.state[p], bootstrap=bootstrap, **kwargs)
+                ceiling = (None if rank_ceilings is None or bootstrap.rotation is not None
+                           else rank_ceilings.get(p))
+                soap_step(p, g, self.state[p], bootstrap=bootstrap,
+                          rank_ceiling=ceiling, **kwargs)
 
     def state_dict(self):
         packed = super().state_dict()
@@ -603,7 +613,7 @@ class DistributedSOAP(torch.optim.Optimizer):
                         raise ValueError('Checkpoint Grams must match FP32 BC ownership')
                     target.copy_(value)
 
-                b.state.update(Q=state.pop('Q'), ready=True)
+                b.state['Q'] = state.pop('Q')
                 b.rotation = TPRotation(
                     *b.state['Q'], b.shape, b.axis, group['rotation_width']
                 )

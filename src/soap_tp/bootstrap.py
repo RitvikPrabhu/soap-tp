@@ -1,6 +1,6 @@
 """FP32 bootstrap for tensor-parallel SOAP.
 
-TP gradient -> block-cyclic Grams -> ELPA eigenvectors -> TP eigenbases.
+TP gradient -> block-cyclic Grams -> eigenvectors -> TP eigenbases.
 The Grams stay block-cyclic for later QR refreshes.
 """
 import ctypes as C
@@ -218,7 +218,8 @@ class TPBootstrap:
     """
 
     def __init__(self, shape, shard_dim, library, comm, block=8, grid=None,
-                 dtype=None, solver=1, *, groups=None, precision='fp32', streams=None):
+                 dtype=None, solver=1, *, groups=None, precision='fp32', streams=None,
+                 rank_reduction=False, coupled_gram=False):
         if precision != 'fp32' or dtype not in (None, torch.float32) or solver != 1:
             raise ValueError("TPBootstrap supports FP32 ELPA1 only")
 
@@ -243,6 +244,8 @@ class TPBootstrap:
         self.rank, self.world, self.comm = comm.rank, comm.size, comm
         self.dtype = torch.float32
         self.solver = ELPA(library)
+        self.rank_reduction = rank_reduction
+        self.coupled_gram = coupled_gram
 
         # All ranks participate in both Gram communication sequences.
         self.owns_groups = groups is None
@@ -254,7 +257,7 @@ class TPBootstrap:
 
         # Gram matrices persist in BC storage; Q will be delivered in TP storage.
         self.grams = [allocate(n, block, grid, self.dtype) for n in shape]
-        self.state = {"Q": None, "ready": False}
+        self.state = {"Q": None}
         self.rotation = None
         self.scalar_cache = {}
         self._gram_indices = {}
@@ -473,44 +476,284 @@ class TPBootstrap:
             offset += size
         return output
 
-    def eigenbasis(self, s, n, native_timings=False):
-        """Return ELPA eigenvectors in BC layout, already in desired order.
 
-        ELPA returns ascending eigenvalues for the negated Gram input,
-        giving descending order for the original positive Gram.
+    def native_eigh(self, gram, n):
+        """Native FP32 ELPA; values are for -2**exponent * Gram, ascending."""
+        work, exponent = self.normalized_input(gram)
+        q, values, _ = self.solver.solve(work, n, self.block, self.grid, self.comm)
+        return q, values, exponent
+
+    def eigenbasis(self, gram, n):
+        """Original independent eigenbasis interface."""
+        return self.native_eigh(gram, n)[0]
+
+    # Only the optional paths below use replicated *bounded* panels. The
+    # gradient, original Grams and full eigenbases remain distributed.
+    def _bc_indices(self, n, device):
+        rows, cols = indices(n, self.block, self.grid, self.rank)
+        return (torch.tensor(rows, device=device, dtype=torch.long),
+                torch.tensor(cols, device=device, dtype=torch.long))
+
+    def _bc_product(self, a, x, transpose=False):
+        """BC matrix times a replicated skinny panel; no dense Gram gather."""
+        rows, cols = self._bc_indices(x.shape[0], x.device)
+        out = torch.zeros_like(x)
+        if transpose:
+            out[cols] = a.T @ x[rows]
+        else:
+            out[rows] = a @ x[cols]
+        dist.all_reduce(out)
+        return out
+
+    def _bc_columns(self, q, n, start, stop):
+        rows, cols = self._bc_indices(n, q.device)
+        take = (cols >= start) & (cols < stop)
+        panel = q.new_zeros((n, stop-start))
+        panel[rows[:, None], (cols[take]-start)[None, :]] = q[:, take]
+        dist.all_reduce(panel)
+        return panel
+
+    def _accept(self, flag):
+        """Every rank must take the same fallback branch."""
+        flag = flag.to(dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return bool(flag.item())
+
+    @staticmethod
+    def _random(a, n, width, seed):
+        rng = torch.Generator(device=a.device).manual_seed(seed)
+        return torch.randn(n, width, generator=rng, dtype=a.dtype, device=a.device)
+
+    def _shared_qr(self, x):
+        """Factor a bounded skinny panel once; share its reflector convention."""
+        k = x.shape[1]
+        packet = x.new_empty(x.numel()+k)
+        if self.rank == 0:
+            try:
+                factors, tau = torch.geqrf(x)
+                packet[:x.numel()].copy_(factors.reshape(-1))
+                packet[x.numel():].copy_(tau)
+            except RuntimeError:
+                packet.fill_(float('nan'))
+        dist.broadcast(packet, src=0)
+        if not torch.isfinite(packet).all().item():
+            return None
+        return packet[:x.numel()].view_as(x), packet[x.numel():]
+
+    def _projected_eigh(self, b):
+        """Small replicated FP32 problem; avoid tiny distributed ELPA setups."""
+        k = b.shape[0]
+        packet = b.new_empty(k*k+k)
+        if self.rank == 0:
+            try:
+                values, v = torch.linalg.eigh((b+b.T)*.5)
+                packet[:k*k].copy_(v.reshape(-1))
+                packet[k*k:].copy_(values)
+            except RuntimeError:
+                packet.fill_(float('nan'))
+        dist.broadcast(packet, src=0)
+        v, values = packet[:k*k].view(k, k), packet[k*k:]
+        if not torch.isfinite(packet).all().item():
+            return None
+        norm = b.norm().clamp_min(torch.finfo(b.dtype).tiny)
+        error = (b @ v - v*values).norm()/norm
+        orth = (v.T @ v - torch.eye(k, device=b.device, dtype=b.dtype)).norm()
+        if not self._accept((error <= 2e-4) & (orth <= 2e-6+2e-4*math.sqrt(k))):
+            return None
+        return values, v
+
+    def _complete(self, gram, n, u, factors, tau):
+        """Write the full BC eigenbasis, generating complement columns in panels.
+
+        The supplied eigenvectors are NOT replaced with the QR vectors.
         """
-        work, _ = self.normalized_input(s)
-        q, _, _ = self.solver.solve(work, n, self.block, self.grid,
-                                    self.comm, native_timings)
-        return q
+        k = u.shape[1]
+        rows, cols = self._bc_indices(n, gram.device)
+        out = torch.empty_like(gram)
+        active = cols < k
+        out[:, active] = u[rows[:, None], cols[active][None, :]]
+        # Bound workspace even for a one-process-column grid.
+        width = min(self.block, max(1, n//2))
+        tail = torch.where(~active)[0]
+        for j in range(0, tail.numel(), width):
+            positions = tail[j:j+width]
+            eye = gram.new_zeros((n, positions.numel()))
+            eye[cols[positions], torch.arange(positions.numel(), device=gram.device)] = 1
+            out[:, positions] = torch.ormqr(factors, tau, eye, left=True, transpose=False)[rows]
+        return out
 
-    def run(self, gradient, beta=.95):
-        """First gradient only: initialize Grams, eigensolve, deliver TP Q.
+    def _range_ok(self, a, q, seed):
+        probes = self._bc_product(a, self._random(a, q.shape[0], 8, seed))
+        error = (probes-q @ (q.T @ probes)).norm()
+        norm = probes.norm().clamp_min(torch.finfo(a.dtype).tiny)
+        return self._accept(error/norm <= 1e-5)
 
-        Each output Q is a TP shard. Grams remain block-cyclic.
+    def reduced_eigh(self, gram, n, rank_ceiling):
+        """Sketch, QR, projected eigensolve, full completion; otherwise native."""
+        # This conservative crossover is a heuristic, not a measured threshold.
+        width = rank_ceiling+16
+        if width > n//2:
+            return None
+        a, exponent = self.normalized_input(gram)
+        for k in (width, width+16):
+            if k > n//2:
+                break
+            y = self._bc_product(a, self._random(a, n, k, 12345))
+            qr = self._shared_qr(y)
+            if qr is None:
+                break
+            factors, tau = qr
+            q = torch.linalg.householder_product(factors, tau)
+            if not self._range_ok(a, q, 54321):
+                continue
+            projected = q.T @ self._bc_product(a, q)
+            solved = self._projected_eigh(projected)
+            if solved is None:
+                break
+            values, v = solved
+            basis = self._complete(gram, n, q @ v, factors, tau)
+            if not self._accept(torch.isfinite(basis).all()):
+                break
+            # Ascending eigenvalues of the negative Gram; the omitted space
+            # is treated as null. Tiny positive values of the negative Gram
+            # are numerical tails, not usable singular values.
+            return basis, torch.cat((values.clamp_max(0), values.new_zeros(n-k))), exponent
+        return None
+
+    def solve_gram(self, gram, n, rank_ceiling):
+        if self.rank_reduction and rank_ceiling+16 <= n//2:
+            reduced = self.reduced_eigh(gram, n, rank_ceiling)
+            if reduced is not None:
+                return reduced
+        return self.native_eigh(gram, n)
+
+    def _gradient_product(self, f, v, large_side):
+        """F @ V, where F is G or G.T with its original TP ownership."""
+        n = self.shape[large_side]
+        if self.axis == large_side:
+            lo, hi = interval(n, self.rank, self.world)
+            out = f.new_zeros((n, v.shape[1]))
+            out[lo:hi] = f @ v
+        else:
+            lo, hi = interval(v.shape[0], self.rank, self.world)
+            out = f @ v[lo:hi]
+        dist.all_reduce(out)
+        return out
+
+    def coupled_eigh(self, gradient, small_side, small_q, values, exponent):
+        """Try direct coupled recovery, without rotating the recovered vectors.
+
+        Reject weak/unstable recovery; never apply a second projected solve.
+        The smaller basis is reused if this path fails.
         """
-        if self.state["ready"]:
-            raise RuntimeError("Bootstrap is single-use; recurring SOAP is outside this component")
+        large_side = 1-small_side
+        d, n = self.shape[small_side], self.shape[large_side]
+        gram = self.grams[large_side]
+        # Native ELPA returns replicated eigenvalues. Agree on one copy for
+        # threshold selection, including for clustered eigenvalues.
+        dist.broadcast(values, src=0)
+        lam = -values
+        k = int((lam > lam.max()*1e-5).sum().item())
+        if k == 0 or (k != n and k > n//2):
+            return None  # avoid a near-square replicated completion panel
+        # Scale F so that F.T @ F matches the smaller solver's positive
+        # normalized Gram: 2**exponent * (1-beta) * G.T @ G (or G @ G.T).
+        half = torch.tensor(exponent//2, device=gradient.device)
+        f = scale_power_two(gradient, half)
+        f.mul_(((1-self._gram_beta)*(2**(exponent % 2))).sqrt())
+        if large_side == 1:
+            f = f.T
+        width = min(self.block, max(1, d//2))
+        rows, cols = self._bc_indices(n, gram.device)
+        out = torch.empty_like(gram) if k == n else None
+        u = gram.new_empty((n, k)) if k < n else None
+        for start in range(0, k, width):
+            stop = min(k, start+width)
+            v = self._bc_columns(small_q, d, start, stop)
+            panel = self._gradient_product(f, v, large_side) / lam[start:stop].sqrt()
+            if u is not None:
+                u[:, start:stop] = panel
+            else:
+                take = (cols >= start) & (cols < stop)
+                out[:, take] = panel[rows[:, None], (cols[take]-start)[None, :]]
+        del f
+
+        # The eigenvector identity is exact only in exact arithmetic. Test
+        # orthogonality and individual Gram-normalized residuals in FP32.
+        a = scale_power_two(gram, torch.tensor(exponent, device=gram.device))
+        norm2 = a.square().sum()
+        dist.all_reduce(norm2)
+        norm = norm2.sqrt().clamp_min(torch.finfo(a.dtype).tiny)
+        orth2 = a.new_zeros(())
+        worst = a.new_zeros(())
+        for start in range(0, k, width):
+            stop = min(k, start+width)
+            panel = u[:, start:stop] if u is not None else self._bc_columns(out, n, start, stop)
+            inner = u.T @ panel if u is not None else self._bc_product(out, panel, transpose=True)
+            inner[torch.arange(start, stop, device=a.device),
+                  torch.arange(stop-start, device=a.device)] -= 1
+            orth2 += inner.square().sum()
+            residual = self._bc_product(a, panel)-panel*lam[start:stop]
+            worst = torch.maximum(worst, (torch.linalg.vector_norm(residual, dim=0)/norm).amax())
+        if not self._accept((orth2.sqrt() <= (2e-6+2e-4*math.sqrt(n))*.5) & (worst <= 2e-4)):
+            return None
+        if u is not None:
+            qr = self._shared_qr(u)
+            if qr is None:
+                return None
+            factors, tau = qr
+            q = torch.linalg.householder_product(factors, tau)
+            # Check discarded directions before treating them as null.
+            if not self._range_ok(a, q, 67891):
+                return None
+            out = self._complete(gram, n, u, factors, tau)
+        if not self._accept(torch.isfinite(out).all()):
+            return None
+        return out
+
+    @torch.no_grad()
+    def run(self, gradient, beta=.95, rank_ceiling=None):
+        """First gradient: form persistent BC Grams and deliver both TP bases."""
+        if self.state['Q'] is not None:
+            raise RuntimeError('Bootstrap is single-use')
+        ceiling = min(self.shape)
+        if rank_ceiling is not None:
+            if not isinstance(rank_ceiling, int) or rank_ceiling < 0:
+                raise ValueError('Expected a nonnegative initial-gradient rank ceiling')
+            ceiling = min(ceiling, rank_ceiling)
         self.form_grams(gradient, beta)
-        outputs, deliveries = [], []
+        outputs, deliveries = [None, None], []
 
-        for s, n in zip(self.grams, self.shape):
-            # ELPA returns a BC basis; delivery converts it to TP.
-            q = self.eigenbasis(s, n)
+        def deliver(side, q):
             ready = torch.cuda.Event()
             ready.record()
             self.delivery_stream.wait_event(ready)
             with torch.cuda.stream(self.delivery_stream):
-                outputs.append(self.deliver(q, n))
+                outputs[side] = self.deliver(q, self.shape[side])
                 end = torch.cuda.Event()
                 end.record()
                 q.record_stream(self.delivery_stream)
             deliveries.append(end)
-            del q
+
+        if self.coupled_gram:
+            small = 1 if self.shape[1] <= self.shape[0] else 0
+            large = 1-small
+            q, values, exponent = self.solve_gram(self.grams[small], self.shape[small], ceiling)
+            other = self.coupled_eigh(gradient, small, q, values, exponent)
+            deliver(small, q)
+            del q, values
+            if other is None:
+                other, _, _ = self.solve_gram(self.grams[large], self.shape[large], ceiling)
+            deliver(large, other)
+            del other
+        else:
+            for side, (gram, n) in enumerate(zip(self.grams, self.shape)):
+                q, _, _ = self.solve_gram(gram, n, ceiling)
+                deliver(side, q)
+                del q
         for end in deliveries:
             end.synchronize()
-
-        self.state.update(Q=outputs, ready=True)
+        self.state['Q'] = outputs
         return self.state
 
     def close(self):
