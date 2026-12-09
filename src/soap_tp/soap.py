@@ -363,7 +363,10 @@ class DistributedSOAP(torch.optim.Optimizer):
         weight_decay=.01, shampoo_beta=.95, correct_bias=True,
         refresh_interval=10, rotation_width=512, block_size=None,
         process_grid=None, precision='fp32',
-        rank_reduction=False, coupled_gram=False
+        rank_reduction=False, coupled_gram=False,
+        fuse_sketch_probes=False, wide_completion=False,
+        pipeline_recovery=False, overlap_gram_eigensolve=False,
+        optimize_validation=False, completion_width=512, recovery_width=512
     ):
         # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
@@ -411,7 +414,14 @@ class DistributedSOAP(torch.optim.Optimizer):
             process_grid=process_grid,
             precision=precision,
             rank_reduction=rank_reduction,
-            coupled_gram=coupled_gram
+            coupled_gram=coupled_gram,
+            fuse_sketch_probes=fuse_sketch_probes,
+            wide_completion=wide_completion,
+            pipeline_recovery=pipeline_recovery,
+            overlap_gram_eigensolve=overlap_gram_eigensolve,
+            optimize_validation=optimize_validation,
+            completion_width=completion_width,
+            recovery_width=recovery_width
         )
         super().__init__(params, defaults)
 
@@ -494,7 +504,14 @@ class DistributedSOAP(torch.optim.Optimizer):
             groups=self._groups, precision=group['precision'],
             streams=self._streams,
             rank_reduction=group.get('rank_reduction', False),
-            coupled_gram=group.get('coupled_gram', False)
+            coupled_gram=group.get('coupled_gram', False),
+            fuse_sketch_probes=group.get('fuse_sketch_probes', False),
+            wide_completion=group.get('wide_completion', False),
+            pipeline_recovery=group.get('pipeline_recovery', False),
+            overlap_gram_eigensolve=group.get('overlap_gram_eigensolve', False),
+            optimize_validation=group.get('optimize_validation', False),
+            completion_width=group.get('completion_width', 512),
+            recovery_width=group.get('recovery_width', 512)
         )
 
         self._bootstraps[p] = b

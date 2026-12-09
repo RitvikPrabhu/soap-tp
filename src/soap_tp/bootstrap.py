@@ -5,6 +5,7 @@ The Grams stay block-cyclic for later QR refreshes.
 """
 import ctypes as C
 import math
+from bisect import bisect_left
 from functools import lru_cache
 from pathlib import Path
 
@@ -219,7 +220,11 @@ class TPBootstrap:
 
     def __init__(self, shape, shard_dim, library, comm, block=8, grid=None,
                  dtype=None, solver=1, *, groups=None, precision='fp32', streams=None,
-                 rank_reduction=False, coupled_gram=False):
+                 rank_reduction=False, coupled_gram=False,
+                 fuse_sketch_probes=False, wide_completion=False,
+                 pipeline_recovery=False, overlap_gram_eigensolve=False,
+                 optimize_validation=False, completion_width=512,
+                 recovery_width=512):
         if precision != 'fp32' or dtype not in (None, torch.float32) or solver != 1:
             raise ValueError("TPBootstrap supports FP32 ELPA1 only")
 
@@ -246,6 +251,18 @@ class TPBootstrap:
         self.solver = ELPA(library)
         self.rank_reduction = rank_reduction
         self.coupled_gram = coupled_gram
+        # Bootstrap-only performance switches. All ranks must agree.
+        self.fuse_sketch_probes = fuse_sketch_probes
+        self.wide_completion = wide_completion
+        self.pipeline_recovery = pipeline_recovery
+        self.overlap_gram_eigensolve = overlap_gram_eigensolve
+        self.optimize_validation = optimize_validation
+        self.completion_width = completion_width
+        self.recovery_width = recovery_width
+        if (not isinstance(completion_width, int) or completion_width < 1
+                or not isinstance(recovery_width, int) or recovery_width < 1):
+            raise ValueError("Bootstrap panel widths must be positive integers")
+        self._bc_index_cache = {}
 
         # All ranks participate in both Gram communication sequences.
         self.owns_groups = groups is None
@@ -385,8 +402,8 @@ class TPBootstrap:
 
             yield
 
-    def form_grams(self, gradient, beta=.95):
-        """Update both BC Gram matrices using an already prepared TP gradient."""
+    def _start_grams(self, gradient, beta, first=0, defer=False):
+        """Enqueue both Gram updates; record a separate completion event per side."""
         lo, hi = interval(self.shape[self.axis], self.rank, self.world)
         expected = list(self.shape)
         expected[self.axis] = hi - lo
@@ -412,14 +429,35 @@ class TPBootstrap:
         for stream in self.streams:
             stream.wait_event(ready)
 
-        # Alternate panels from the left and right Grams to enable overlap.
-        jobs = [self.gram_tiles(gradient, side, beta) for side in range(2)]
+        # Launch every Gram collective in the same order on all ranks before
+        # starting any eigensolver collective. No host threads or concurrent MPI.
+        jobs = [(side, self.gram_tiles(gradient, side, beta))
+                for side in (first, 1-first)]
+        events = [None, None]
         while jobs:
-            jobs = [job for job in jobs if next(job, False) is not False]
-
-        # ELPA and later rotations must see both completed Gram updates.
+            pending = []
+            for side, job in jobs:
+                if next(job, False) is False:
+                    if defer:
+                        event = torch.cuda.Event()
+                        event.record(self.streams[side])
+                        events[side] = event
+                else:
+                    pending.append((side, job))
+            jobs = pending
+        if defer:
+            return events
+        # Preserve the original fences in ordinary SOAP and the native baseline.
         for stream in self.streams:
             stream.synchronize()
+        return None
+
+    def _finish_grams(self, events):
+        """Join both producers and retain the existing collective finite check."""
+        if events is not None:
+            stream = torch.cuda.current_stream()
+            for event in events:
+                stream.wait_event(event)
 
         # Collective failure decision: do not let one rank enter ELPA alone.
         finite = (torch.isfinite(self.grams[0]).all()
@@ -430,6 +468,10 @@ class TPBootstrap:
             raise ValueError("Nonfinite Gram values")
 
         return self.grams
+
+    def form_grams(self, gradient, beta=.95):
+        """Synchronous API for ordinary SOAP updates; only bootstrap defers joins."""
+        return self._finish_grams(self._start_grams(gradient, beta))
 
     def normalized_input(self, s):
         """Prepare a scaled, negative BC Gram for ascending-order FP32 ELPA."""
@@ -490,25 +532,40 @@ class TPBootstrap:
     # Only the optional paths below use replicated *bounded* panels. The
     # gradient, original Grams and full eigenbases remain distributed.
     def _bc_indices(self, n, device):
-        rows, cols = indices(n, self.block, self.grid, self.rank)
-        return (torch.tensor(rows, device=device, dtype=torch.long),
+        key = (n, device)
+        if key not in self._bc_index_cache:
+            rows, cols = indices(n, self.block, self.grid, self.rank)
+            self._bc_index_cache[key] = (
+                torch.tensor(rows, device=device, dtype=torch.long),
                 torch.tensor(cols, device=device, dtype=torch.long))
+        return self._bc_index_cache[key]
 
-    def _bc_product(self, a, x, transpose=False):
-        """BC matrix times a replicated skinny panel; no dense Gram gather."""
+    def _column_slice(self, n, start, stop):
+        # BC indices are sorted. Avoid CUDA boolean indexing and its dynamic
+        # shape/host synchronization in the panel loops.
+        _, cols = indices(n, self.block, self.grid, self.rank)
+        return slice(bisect_left(cols, start), bisect_left(cols, stop))
+
+    def _bc_partial(self, a, x, out, transpose=False):
         rows, cols = self._bc_indices(x.shape[0], x.device)
-        out = torch.zeros_like(x)
+        out.zero_()
         if transpose:
             out[cols] = a.T @ x[rows]
         else:
             out[rows] = a @ x[cols]
+        return out
+
+    def _bc_product(self, a, x, transpose=False):
+        """BC matrix times a replicated skinny panel; no dense Gram gather."""
+        out = self._bc_partial(a, x, torch.empty_like(x, memory_format=torch.contiguous_format), transpose)
         dist.all_reduce(out)
         return out
 
-    def _bc_columns(self, q, n, start, stop):
+    def _bc_columns(self, q, n, start, stop, out=None):
         rows, cols = self._bc_indices(n, q.device)
-        take = (cols >= start) & (cols < stop)
-        panel = q.new_zeros((n, stop-start))
+        take = self._column_slice(n, start, stop)
+        panel = q.new_empty((n, stop-start)) if out is None else out
+        panel.zero_()
         panel[rows[:, None], (cols[take]-start)[None, :]] = q[:, take]
         dist.all_reduce(panel)
         return panel
@@ -563,27 +620,27 @@ class TPBootstrap:
         return values, v
 
     def _complete(self, gram, n, u, factors, tau):
-        """Write the full BC eigenbasis, generating complement columns in panels.
-
-        The supplied eigenvectors are NOT replaced with the QR vectors.
-        """
+        """Generate full BC eigenbasis in independently tuned column panels."""
         k = u.shape[1]
         rows, cols = self._bc_indices(n, gram.device)
         out = torch.empty_like(gram)
-        active = cols < k
-        out[:, active] = u[rows[:, None], cols[active][None, :]]
-        # Bound workspace even for a one-process-column grid.
-        width = min(self.block, max(1, n//2))
-        tail = torch.where(~active)[0]
-        for j in range(0, tail.numel(), width):
-            positions = tail[j:j+width]
-            eye = gram.new_zeros((n, positions.numel()))
-            eye[cols[positions], torch.arange(positions.numel(), device=gram.device)] = 1
-            out[:, positions] = torch.ormqr(factors, tau, eye, left=True, transpose=False)[rows]
+        active = self._column_slice(n, 0, k).stop
+        out[:, :active] = u[rows[:, None], cols[:active][None, :]]
+        # Bound workspace even for a one-process-column grid. The ELPA tile
+        # width is not a good proxy for the ORMQR kernel's preferred width.
+        width = min(self.completion_width if self.wide_completion else self.block,
+                    max(1, n//2))
+        for start in range(active, cols.numel(), width):
+            stop = min(start+width, cols.numel())
+            eye = gram.new_zeros((n, stop-start))
+            eye[cols[start:stop], torch.arange(stop-start, device=gram.device)] = 1
+            out[:, start:stop] = torch.ormqr(
+                factors, tau, eye, left=True, transpose=False)[rows]
         return out
 
-    def _range_ok(self, a, q, seed):
-        probes = self._bc_product(a, self._random(a, q.shape[0], 8, seed))
+    def _range_ok(self, a, q, seed, probes=None):
+        if probes is None:
+            probes = self._bc_product(a, self._random(a, q.shape[0], 8, seed))
         error = (probes-q @ (q.T @ probes)).norm()
         norm = probes.norm().clamp_min(torch.finfo(a.dtype).tiny)
         return self._accept(error/norm <= 1e-5)
@@ -595,16 +652,28 @@ class TPBootstrap:
         if width > n//2:
             return None
         a, exponent = self.normalized_input(gram)
+        probes = None
         for k in (width, width+16):
             if k > n//2:
                 break
-            y = self._bc_product(a, self._random(a, n, k, 12345))
+            omega = self._random(a, n, k, 12345)
+            if self.fuse_sketch_probes and probes is None:
+                # Independent seeds; combine only the applications of A.
+                psi = self._random(a, n, 8, 54321)
+                sampled = self._bc_product(a, torch.cat((omega, psi), dim=1))
+                y, probes = sampled[:, :k].contiguous(), sampled[:, k:].contiguous()
+                del psi, sampled
+            else:
+                # Unfused: probes are applied separately after QR.
+                # Fused expansion: reuse the original independent probes.
+                y = self._bc_product(a, omega)
+            del omega
             qr = self._shared_qr(y)
             if qr is None:
                 break
             factors, tau = qr
             q = torch.linalg.householder_product(factors, tau)
-            if not self._range_ok(a, q, 54321):
+            if not self._range_ok(a, q, 54321, probes=probes):
                 continue
             projected = q.T @ self._bc_product(a, q)
             solved = self._projected_eigh(projected)
@@ -627,20 +696,171 @@ class TPBootstrap:
                 return reduced
         return self.native_eigh(gram, n)
 
-    def _gradient_product(self, f, v, large_side):
-        """F @ V, where F is G or G.T with its original TP ownership."""
-        n = self.shape[large_side]
+    def _gradient_partial(self, f, v, large_side, out):
+        """Local contribution to F @ V, with the original TP ownership."""
         if self.axis == large_side:
-            lo, hi = interval(n, self.rank, self.world)
-            out = f.new_zeros((n, v.shape[1]))
-            out[lo:hi] = f @ v
+            lo, hi = interval(self.shape[large_side], self.rank, self.world)
+            out.zero_()
+            torch.mm(f, v, out=out[lo:hi])
         else:
             lo, hi = interval(v.shape[0], self.rank, self.world)
-            out = f @ v[lo:hi]
+            torch.mm(f, v[lo:hi], out=out)
+        return out
+
+    def _gradient_product(self, f, v, large_side):
+        out = f.new_empty((self.shape[large_side], v.shape[1]))
+        self._gradient_partial(f, v, large_side, out)
         dist.all_reduce(out)
         return out
 
-    def coupled_eigh(self, gradient, small_side, small_q, values, exponent):
+    def _recovery_panel_width(self, d, k):
+        if self.pipeline_recovery:
+            return min(self.recovery_width, max(1, (d-1)//2), k)
+        return min(self.block, max(1, d//2), k)
+
+    def _recover_panels(self, f, small_q, small_side, lam, k, u, out):
+        """Two-buffer pipeline: fetch V on the communication stream, GEMM on
+        the caller stream, reduce on the communication stream, then store.
+
+        All ranks issue the same ordered WORLD collectives on one stream.
+        Events protect the buffer producer, consumer and next reuse. The
+        last (short) panel uses a contiguous view of the same flat buffer.
+        """
+        large_side = 1-small_side
+        d, n = self.shape[small_side], self.shape[large_side]
+        rows, cols = self._bc_indices(n, f.device)
+        # Two fetch buffers must not collectively replicate the full small
+        # basis. For very small/single-panel problems, use the serial path.
+        width = self._recovery_panel_width(d, k)
+        # Keep the unfused arithmetic when the pipeline switch is off.
+        inv = lam[:k].rsqrt() if self.pipeline_recovery else None
+
+        def store(panel, start, stop):
+            if inv is None:
+                panel.div_(lam[start:stop].sqrt())
+            else:
+                panel.mul_(inv[start:stop])
+            if u is not None:
+                u[:, start:stop].copy_(panel)
+            else:
+                take = self._column_slice(n, start, stop)
+                out[:, take] = panel[rows[:, None], (cols[take]-start)[None, :]]
+
+        if not self.pipeline_recovery or not f.is_cuda or 2*width >= d or width >= k:
+            # Also used for mathematical CPU tests, not a CPU training backend.
+            for start in range(0, k, width):
+                stop = min(k, start+width)
+                v = self._bc_columns(small_q, d, start, stop)
+                store(self._gradient_product(f, v, large_side), start, stop)
+            return
+
+        compute = torch.cuda.current_stream(f.device)
+        comm = self.delivery_stream
+        vbuf = [f.new_empty(d*width) for _ in range(2)]
+        pbuf = [f.new_empty(n*width) for _ in range(2)]
+        # Initialize both cached BC index tensors on the producer stream.
+        # Otherwise the first fetch may populate the cache on the comm stream.
+        small_rows, small_cols = self._bc_indices(d, f.device)
+        ready = torch.cuda.Event()
+        ready.record(compute)
+        comm.wait_event(ready)
+        for buffer in vbuf+pbuf:
+            buffer.record_stream(comm)
+        # small_q was produced on the caller stream. Its storage must stay
+        # alive through communication even if the caller releases it early.
+        small_q.record_stream(comm)
+        for tensor in (small_rows, small_cols):
+            tensor.record_stream(comm)
+        free = [None, None]
+
+        def fetch(start):
+            stop = min(k, start+width)
+            slot = (start//width) % 2
+            count = stop-start
+            v = vbuf[slot][:d*count].view(d, count)
+            p = pbuf[slot][:n*count].view(n, count)
+            with torch.cuda.stream(comm):
+                if free[slot] is not None:
+                    comm.wait_event(free[slot])
+                self._bc_columns(small_q, d, start, stop, out=v)
+                fetched = torch.cuda.Event()
+                fetched.record(comm)
+            return start, stop, slot, v, p, fetched
+
+        current = fetch(0)
+        while current is not None:
+            start, stop, slot, v, p, fetched = current
+            compute.wait_event(fetched)
+            self._gradient_partial(f, v, large_side, p)
+            produced = torch.cuda.Event()
+            produced.record(compute)
+
+            # Enqueue the next fetch before waiting for this panel's GEMM.
+            # RCCL may now transfer V[i+1] while the GPU computes F @ V[i].
+            following = fetch(stop) if stop < k else None
+            with torch.cuda.stream(comm):
+                comm.wait_event(produced)
+                request = dist.all_reduce(p, async_op=True)
+                request.wait()
+                reduced = torch.cuda.Event()
+                reduced.record(comm)
+            compute.wait_event(reduced)
+            store(p, start, stop)
+            free[slot] = torch.cuda.Event()
+            free[slot].record(compute)
+            current = following
+
+    def _recovered_orth_ok(self, u, n, width):
+        """Exact orthogonality check, in bounded BLAS-3 panels."""
+        orth2 = u.new_zeros(())
+        k = u.shape[1]
+        for start in range(0, k, width):
+            stop = min(k, start+width)
+            inner = u.T @ u[:, start:stop]
+            inner[start:stop].diagonal().sub_(1)
+            orth2 += inner.square().sum()
+        return self._accept(orth2.sqrt() <= (2e-6+2e-4*math.sqrt(n))*.5)
+
+    def _coupled_valid(self, a, u, out, lam, k, n, width):
+        """Keep every recovered-column residual; fuse full-rank products.
+
+        With optimize_validation, reject bad skinny panels early and pack
+        full-rank orthogonality and residual reductions together. Otherwise
+        evaluate both original checks. No weakened tolerances.
+        """
+        limit = (2e-6+2e-4*math.sqrt(n))*.5
+        norm2 = a.square().sum()
+        dist.all_reduce(norm2)
+        norm = norm2.sqrt().clamp_min(torch.finfo(a.dtype).tiny)
+        orth2 = a.new_zeros(())
+        worst = a.new_zeros(())
+        for start in range(0, k, width):
+            stop = min(k, start+width)
+            if u is not None:
+                panel = u[:, start:stop].contiguous()
+                # The optimized path already checked the entire U.T @ U.
+                inner = None if self.optimize_validation else u.T @ panel
+                residual = self._bc_product(a, panel)
+            else:
+                panel = self._bc_columns(out, n, start, stop)
+                if self.optimize_validation:
+                    # Same replicated shape and SUM reduction; pack both.
+                    packed = a.new_empty((2, n, stop-start))
+                    self._bc_partial(out, panel, packed[0], transpose=True)
+                    self._bc_partial(a, panel, packed[1])
+                    dist.all_reduce(packed)
+                    inner, residual = packed[0], packed[1]
+                else:
+                    inner = self._bc_product(out, panel, transpose=True)
+                    residual = self._bc_product(a, panel)
+            if inner is not None:
+                inner[start:stop].diagonal().sub_(1)
+                orth2 += inner.square().sum()
+            residual.sub_(panel*lam[start:stop])
+            worst = torch.maximum(worst, (torch.linalg.vector_norm(residual, dim=0)/norm).amax())
+        return self._accept((orth2.sqrt() <= limit) & (worst <= 2e-4))
+
+    def coupled_eigh(self, gradient, small_side, small_q, values, exponent, before_validate=None):
         """Try direct coupled recovery, without rotating the recovered vectors.
 
         Reject weak/unstable recovery; never apply a second projected solve.
@@ -663,39 +883,24 @@ class TPBootstrap:
         f.mul_(((1-self._gram_beta)*(2**(exponent % 2))).sqrt())
         if large_side == 1:
             f = f.T
-        width = min(self.block, max(1, d//2))
-        rows, cols = self._bc_indices(n, gram.device)
         out = torch.empty_like(gram) if k == n else None
         u = gram.new_empty((n, k)) if k < n else None
-        for start in range(0, k, width):
-            stop = min(k, start+width)
-            v = self._bc_columns(small_q, d, start, stop)
-            panel = self._gradient_product(f, v, large_side) / lam[start:stop].sqrt()
-            if u is not None:
-                u[:, start:stop] = panel
-            else:
-                take = (cols >= start) & (cols < stop)
-                out[:, take] = panel[rows[:, None], (cols[take]-start)[None, :]]
+        self._recover_panels(f, small_q, small_side, lam, k, u, out)
         del f
 
-        # The eigenvector identity is exact only in exact arithmetic. Test
-        # orthogonality and individual Gram-normalized residuals in FP32.
+        width = self._recovery_panel_width(d, k)
+        # Many FP32 direct-recovery failures are orthogonality failures. This
+        # check does not need the large Gram; skip all Gram residual products
+        # when the recovered skinny panel is already invalid.
+        if (self.optimize_validation and u is not None
+                and not self._recovered_orth_ok(u, n, width)):
+            return None
+        # Recovery only needs G and the small eigensystem; wait for the large
+        # Gram at its first use (not before the recovery GEMMs).
+        if before_validate is not None:
+            before_validate()
         a = scale_power_two(gram, torch.tensor(exponent, device=gram.device))
-        norm2 = a.square().sum()
-        dist.all_reduce(norm2)
-        norm = norm2.sqrt().clamp_min(torch.finfo(a.dtype).tiny)
-        orth2 = a.new_zeros(())
-        worst = a.new_zeros(())
-        for start in range(0, k, width):
-            stop = min(k, start+width)
-            panel = u[:, start:stop] if u is not None else self._bc_columns(out, n, start, stop)
-            inner = u.T @ panel if u is not None else self._bc_product(out, panel, transpose=True)
-            inner[torch.arange(start, stop, device=a.device),
-                  torch.arange(stop-start, device=a.device)] -= 1
-            orth2 += inner.square().sum()
-            residual = self._bc_product(a, panel)-panel*lam[start:stop]
-            worst = torch.maximum(worst, (torch.linalg.vector_norm(residual, dim=0)/norm).amax())
-        if not self._accept((orth2.sqrt() <= (2e-6+2e-4*math.sqrt(n))*.5) & (worst <= 2e-4)):
+        if not self._coupled_valid(a, u, out, lam, k, n, width):
             return None
         if u is not None:
             qr = self._shared_qr(u)
@@ -721,7 +926,29 @@ class TPBootstrap:
             if not isinstance(rank_ceiling, int) or rank_ceiling < 0:
                 raise ValueError('Expected a nonnegative initial-gradient rank ceiling')
             ceiling = min(ceiling, rank_ceiling)
-        self.form_grams(gradient, beta)
+        small = 1 if self.shape[1] <= self.shape[0] else 0
+        large = 1-small
+        overlap = self.overlap_gram_eigensolve
+        events = self._start_grams(gradient, beta, first=small, defer=True) if overlap else None
+        pending = events is not None
+        if not pending:
+            self.form_grams(gradient, beta)
+
+        def finish_grams():
+            nonlocal pending
+            if pending:
+                self._finish_grams(events)
+                pending = False
+
+        def solve(side):
+            if pending:
+                torch.cuda.current_stream().wait_event(events[side])
+            # All Gram collectives were enqueued in the same order on all
+            # ranks. Allow the small solve to begin after its producer event.
+            # ELPA's native GPU fences remain intact: actual overlap depends
+            # on the HIP/MPI/ELPA build and must be qualified on Frontier.
+            return self.solve_gram(self.grams[side], self.shape[side], ceiling)
+
         outputs, deliveries = [None, None], []
 
         def deliver(side, q):
@@ -735,24 +962,34 @@ class TPBootstrap:
                 q.record_stream(self.delivery_stream)
             deliveries.append(end)
 
-        if self.coupled_gram:
-            small = 1 if self.shape[1] <= self.shape[0] else 0
-            large = 1-small
-            q, values, exponent = self.solve_gram(self.grams[small], self.shape[small], ceiling)
-            other = self.coupled_eigh(gradient, small, q, values, exponent)
-            deliver(small, q)
-            del q, values
-            if other is None:
-                other, _, _ = self.solve_gram(self.grams[large], self.shape[large], ceiling)
-            deliver(large, other)
-            del other
-        else:
-            for side, (gram, n) in enumerate(zip(self.grams, self.shape)):
-                q, _, _ = self.solve_gram(gram, n, ceiling)
-                deliver(side, q)
-                del q
-        for end in deliveries:
-            end.synchronize()
+        try:
+            if self.coupled_gram:
+                q, values, exponent = solve(small)
+                other = self.coupled_eigh(gradient, small, q, values, exponent,
+                                          before_validate=finish_grams)
+                # A skipped/rejected recovery may not have reached validation.
+                finish_grams()
+                deliver(small, q)
+                del q, values
+                if other is None:
+                    other, _, _ = solve(large)
+                deliver(large, other)
+                del other
+            else:
+                # Preserve the original baseline ordering when flags are off.
+                for side in ((small, large) if overlap else (0, 1)):
+                    q, _, _ = solve(side)
+                    deliver(side, q)
+                    del q
+                finish_grams()
+        finally:
+            # Keep producer/consumer lifetimes safe on an exceptional exit.
+            # Do not initiate a new collective from exception cleanup.
+            if pending:
+                for event in events:
+                    event.synchronize()
+            for end in deliveries:
+                end.synchronize()
         self.state['Q'] = outputs
         return self.state
 
