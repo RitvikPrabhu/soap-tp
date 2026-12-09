@@ -1,34 +1,23 @@
-"""FP32 bootstrap for tensor-parallel SOAP.
+"""SOAP preconditioner: running Grams, initialization and QR refresh.
 
-TP gradient -> block-cyclic Grams -> eigenvectors -> TP eigenbases.
-The Grams stay block-cyclic for later QR refreshes.
+Bootstrap uses block-cyclic Grams for ELPA. Ordinary updates may retain
+one Gram in native-row ownership. Refresh converts only as required.
 """
 import ctypes as C
+import hashlib
+import os
 import math
 from bisect import bisect_left
-from functools import lru_cache
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 
-from . import fp32
+from . import distributed as fp32
+from .distributed import block_cyclic_indices, interval, indices, move
 
 
 # --- TP and block-cyclic ownership ------------------------------------------
-
-
-@lru_cache(maxsize=None)
-def block_cyclic_indices(n, block, process, count):
-    """Ascending global indices owned by one row/column of the process grid."""
-    if n < 0 or block < 1 or count < 1 or not 0 <= process < count:
-        raise ValueError('Require nonnegative size, positive block/count and a valid process')
-    return tuple(i for start in range(process*block, n, count*block)
-                 for i in range(start, min(start+block, n)))
-
-
-def interval(n, rank, world):
-    return n * rank // world, n * (rank + 1) // world
 
 
 def allocate(n, block, grid, dtype):
@@ -39,11 +28,6 @@ def allocate(n, block, grid, dtype):
     rows, cols = indices(n, block, grid, dist.get_rank())
     # ELPA owns column-major local tiles with a nonzero leading dimension.
     return torch.zeros((max(1, len(cols)), max(1, len(rows))), dtype=dtype, device='cuda').T
-
-
-def indices(n, block, grid, rank):
-    return (block_cyclic_indices(n, block, rank // grid[1], grid[0]),
-            block_cyclic_indices(n, block, rank % grid[1], grid[1]))
 
 
 # --- FP32 scaling used before native ELPA -----------------------------------
@@ -279,6 +263,11 @@ class TPBootstrap:
         self.scalar_cache = {}
         self._gram_indices = {}
         self._gram_beta_configuration = None
+        # Bootstrap always starts with BC Grams. Ordinary updates may retain
+        # the sharded-side Gram in native logical row ownership instead.
+        self.native_gram = False
+        self._ordinary_groups = {}
+        self._owns_ordinary_groups = True
 
     # Gram construction: native TP gradients -> block-cyclic L and R.
     def panel(self, g, start, end, group, out=None):
@@ -301,11 +290,27 @@ class TPBootstrap:
 
         return panel
 
-    def gram_tiles(self, g, side, beta):
+    def gram_tiles(self, g, side, beta, panel_consumer=None):
         """Complete one bounded column panel, delivered directly to its BC owners."""
         n, b, grid = self.shape[side], self.block, self.grid
         group, stream = self.groups[side], self.streams[side]
         target = self.grams[side]
+        if side == self.axis and self.native_gram:
+            # This Gram's contraction is already local. Retain complete rows
+            # instead of packing and sending them to BC owners every step.
+            with torch.cuda.stream(stream):
+                logical = g if side == 0 else g.T
+                complement = 1-beta
+                storage = g.new_empty((b, self.shape[1-side]))
+            for j in range(0, n, b):
+                with torch.cuda.stream(stream):
+                    width = min(b, n-j)
+                    panel = self.panel(g, j, j+width, group, out=storage[:width])
+                    if panel_consumer is not None:
+                        panel_consumer(j, j+width, panel)
+                    fp32.ema_(target[:, j:j+width], logical @ panel.T, beta, complement)
+                yield
+            return
         with torch.cuda.stream(stream):
             complement = 1-beta
             logical = g if side == 0 else g.T
@@ -356,6 +361,8 @@ class TPBootstrap:
                     input_splits, output_splits = splits[split_key]
 
                     self.panel(g, j, j+width, group, out=panel)
+                    if panel_consumer is not None:
+                        panel_consumer(j, j+width, panel)
                     partial = logical @ panel.T
 
                     # Each native row is complete already: route it, do not reduce it again.
@@ -402,7 +409,7 @@ class TPBootstrap:
 
             yield
 
-    def _start_grams(self, gradient, beta, first=0, defer=False):
+    def _start_grams(self, gradient, beta, first=0, defer=False, panel_consumer=None):
         """Enqueue both Gram updates; record a separate completion event per side."""
         lo, hi = interval(self.shape[self.axis], self.rank, self.world)
         expected = list(self.shape)
@@ -431,8 +438,9 @@ class TPBootstrap:
 
         # Launch every Gram collective in the same order on all ranks before
         # starting any eigensolver collective. No host threads or concurrent MPI.
-        jobs = [(side, self.gram_tiles(gradient, side, beta))
-                for side in (first, 1-first)]
+        jobs = [(side, self.gram_tiles(gradient, side, beta, panel_consumer=panel_consumer)
+                 if panel_consumer is not None and side == self.axis
+                 else self.gram_tiles(gradient, side, beta)) for side in (first, 1-first)]
         events = [None, None]
         while jobs:
             pending = []
@@ -469,9 +477,11 @@ class TPBootstrap:
 
         return self.grams
 
-    def form_grams(self, gradient, beta=.95):
-        """Synchronous API for ordinary SOAP updates; only bootstrap defers joins."""
-        return self._finish_grams(self._start_grams(gradient, beta))
+    def form_grams(self, gradient, beta=.95, *, panel_consumer=None):
+        """Complete both Gram updates; optionally reuse the native-axis panels."""
+        if panel_consumer is None:
+            return self._finish_grams(self._start_grams(gradient, beta))
+        return self._finish_grams(self._start_grams(gradient, beta, panel_consumer=panel_consumer))
 
     def normalized_input(self, s):
         """Prepare a scaled, negative BC Gram for ascending-order FP32 ELPA."""
@@ -994,7 +1004,314 @@ class TPBootstrap:
         return self.state
 
     def close(self):
+        if self._owns_ordinary_groups:
+            for groups in self._ordinary_groups.values():
+                groups.close()
         if self.owns_groups:
             for group in self.groups:
                 dist.destroy_process_group(group)
         self.solver.close()
+
+
+# --- Native blocked Householder QR ------------------------------------
+
+panel_library = None
+panel_identity = None
+if os.environ.get('SOAP_BLOCKED_PANEL_LIBRARY'):
+    path = Path(os.environ['SOAP_BLOCKED_PANEL_LIBRARY']).resolve(strict=True)
+    panel_library = C.CDLL(str(path), mode=C.RTLD_LOCAL)
+    panel_library.soap_blocked_panel_qr.argtypes = [C.c_void_p]*2+[C.c_int]*3+[C.c_void_p]
+    panel_library.soap_blocked_panel_qr.restype = C.c_int
+    panel_library.soap_blocked_panel_qr_calls.argtypes = []
+    panel_library.soap_blocked_panel_qr_calls.restype = C.c_ulonglong
+    panel_library.soap_blocked_compact_t.argtypes = [C.c_void_p]*3+[C.c_int, C.c_void_p]
+    panel_library.soap_blocked_compact_t.restype = C.c_int
+    panel_library.soap_blocked_compact_t_calls.argtypes = []
+    panel_library.soap_blocked_compact_t_calls.restype = C.c_ulonglong
+    panel_identity = dict(backend='scaled_fp32_explicit_hip', path=str(path),
+                          sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+@torch.no_grad()
+def factor_panel(panel, packed=None, tau=None):
+    if panel.dtype != torch.float32:
+        raise ValueError('Panel QR requires FP32')
+    if panel.device.type == 'cpu':
+        return torch.geqrf(panel.contiguous())  # Explicit CPU development path only.
+    if panel_library is None:
+        raise RuntimeError('SOAP_BLOCKED_PANEL_LIBRARY is required for GPU blocked QR')
+    m, width = panel.shape
+    if packed is None:
+        packed = torch.empty((width, m), device=panel.device, dtype=panel.dtype).T
+    if (packed.shape != panel.shape or packed.dtype != panel.dtype or packed.device != panel.device
+            or packed.stride() != (1, m)):
+        raise ValueError('Panel QR requires matching owned column-major storage')
+    packed.copy_(panel)
+    if tau is None:
+        tau = panel.new_empty(width)
+    if tau.shape != (width,) or tau.dtype != panel.dtype or tau.device != panel.device or tau.stride() != (1,):
+        raise ValueError('Panel QR requires matching contiguous tau storage')
+    status = panel_library.soap_blocked_panel_qr(packed.data_ptr(), tau.data_ptr(),
+             m, width, m, torch.cuda.current_stream(panel.device).cuda_stream)
+    if status:
+        raise RuntimeError(('Blocked FP32 panel launch failed', status))
+    return packed, tau
+
+
+@torch.no_grad()
+def householder(a, q, n, rows, cols, block=32):
+    if a.dtype != torch.float32 or q.dtype != torch.float32:
+        raise ValueError('Blocked TP QR requires FP32')
+    if n < 2 or block < 1 or a.shape != q.shape:
+        raise ValueError('Invalid blocked TP QR dimensions')
+    row_tp, col_tp = len(cols) == n, len(rows) == n
+    if row_tp == col_tp:
+        raise ValueError('Blocked QR requires native ROW or COL TP shards')
+    if a.is_cuda and panel_library is None:
+        raise RuntimeError('Explicit GPU panel library missing before QR')
+    panel_calls = panel_library.soap_blocked_panel_qr_calls() if a.is_cuda else 0
+    t_calls = panel_library.soap_blocked_compact_t_calls() if a.is_cuda else 0
+    rr = torch.tensor(rows, device=a.device, dtype=torch.long)
+    cc = torch.tensor(cols, device=a.device, dtype=torch.long)
+    q.copy_((rr[:, None] == cc[None, :]).to(a.dtype))
+    # Even small cases never replicate a full n-by-n input or basis.
+    block = min(block, max(1, n//2))
+    panel_storage = a.new_empty(n*block)
+    packed_storage = a.new_empty(n*block) if a.is_cuda else None
+    tau_storage = a.new_empty(block) if a.is_cuda else None
+    rlo, rhi = (rows[0], rows[-1]+1) if rows else (0, 0)
+    clo, chi = (cols[0], cols[-1]+1) if cols else (0, 0)
+    stats = dict(backend='blocked_tp', panels=(n+block-1)//block, block=block,
+                 panel_backend=panel_identity if a.is_cuda else dict(backend='cpu_torch_geqrf_development'))
+    for start in range(0, n, block):
+        stop = min(n, start+block)
+        width = stop-start
+        local_active = min(max(start-rlo, 0), len(rows))
+        panel_lo, panel_hi = max(clo, start), min(chi, stop)
+        panel = panel_storage[:(n-start)*width].view(n-start, width)
+        panel.zero_()  # Unowned entries must remain zero for the panel reduction.
+        if row_tp:
+            panel[max(rlo-start, 0):max(rhi-start, 0)] = a[local_active:, start:stop]
+        elif panel_lo < panel_hi:
+            panel[:, panel_lo-start:panel_hi-start] = a[start:, panel_lo-clo:panel_hi-clo]
+        dist.all_reduce(panel)
+        # Every rank factors the identical bounded panel; no scalar MPI/RCCL loop.
+        packed = packed_storage[:panel.numel()].view(width, n-start).T if a.is_cuda else None
+        tau = tau_storage[:width] if a.is_cuda else None
+        packed, tau = factor_panel(panel, packed, tau)
+        # The collected panel is dead after packing; reuse its row-major storage for V.
+        v = torch.tril(packed, diagonal=-1, out=panel)
+        diagonal = torch.arange(width, device=a.device)
+        v[diagonal, diagonal] = 1
+        # H0 ... Hb-1 = I - V T V.T, including tau=0 identity reflectors.
+        inner = v.T @ v
+        if a.is_cuda:
+            if (width > 64 or inner.shape != (width, width) or tau.shape != (width,) or
+                    inner.stride() != (width, 1) or tau.stride() != (1,) or tau.dtype != torch.float32):
+                raise ValueError('Native compact T requires contiguous FP32 factors and width <= 64')
+            t = a.new_empty((width, width))
+            status = panel_library.soap_blocked_compact_t(inner.data_ptr(), tau.data_ptr(), t.data_ptr(),
+                     width, torch.cuda.current_stream(a.device).cuda_stream)
+            if status:
+                raise RuntimeError(('Blocked FP32 compact T launch failed', status))
+        else:
+            t = a.new_zeros((width, width))
+            for j in range(width):
+                t[j, j] = tau[j]
+                if j:
+                    t[:j, j] = -tau[j]*(t[:j, :j] @ inner[:j, j])
+        first = min(max(stop-clo, 0), len(cols))
+        vr = v[max(rlo-start, 0):max(rhi-start, 0)] if row_tp else v
+        if (row_tp and stop < n) or (col_tp and first < len(cols)):
+            trailing = a[local_active:, stop:] if row_tp else a[start:, first:]
+            dots = vr.T @ trailing
+            if row_tp:
+                dist.all_reduce(dots)
+            trailing.addmm_(vr, t.T @ dots, beta=1, alpha=-1)
+        # Store R in the original native panel; finished rows stay unchanged.
+        # V has already copied the reflectors, so packed's lower triangle is dead.
+        rpanel = packed.triu_()
+        if row_tp:
+            a[local_active:, start:stop] = rpanel[max(rlo-start, 0):max(rhi-start, 0)]
+        elif panel_lo < panel_hi:
+            a[start:, panel_lo-clo:panel_hi-clo] = rpanel[:, panel_lo-start:panel_hi-start]
+        # Q <- Q H, never a COL-to-ROW conversion or a thin-Q replacement.
+        local_col = min(max(start-clo, 0), len(cols))
+        vc = v if row_tp else v[max(clo-start, 0):max(chi-start, 0)]
+        q_active = q[:, start:] if row_tp else q[:, local_col:]
+        dots = q_active @ vc
+        if col_tp:
+            dist.all_reduce(dots)
+        q_active.addmm_(dots @ t, vc.T, beta=1, alpha=-1)
+    if a.is_cuda:
+        stats['panel_calls'] = panel_library.soap_blocked_panel_qr_calls()-panel_calls
+        stats['compact_t_calls'] = panel_library.soap_blocked_compact_t_calls()-t_calls
+        if stats['panel_calls'] != stats['panels'] or stats['compact_t_calls'] != stats['panels']:
+            raise RuntimeError('Blocked panel/T dispatch count mismatch')
+    return stats
+
+
+# --- Basis refresh and variance permutation ---------------------------
+
+def _tuned_blocks(shape, world, grid):
+    return (world == 8 and (grid is None or tuple(grid) == (2, 4))
+            and len(shape) == 2)
+
+
+def tp_indices(b, n, axis=None):
+    axis = b.axis if axis is None else axis
+    lo, hi = interval(n, b.rank, b.world)
+    return (list(range(lo, hi)), list(range(n))) if axis == 0 else (
+        list(range(n)), list(range(lo, hi)))
+
+
+@torch.no_grad()
+def owner_product(b, a, q, n, axis=None):
+    """Multiply a block-cyclic Gram by a row- or column-sharded basis."""
+    axis = b.axis if axis is None else axis
+    rows, cols = tp_indices(b, n, axis)
+    ar, ac = indices(n, b.block, b.grid, b.rank)
+
+    if not hasattr(b, '_product_indices'):
+        b._product_indices = {}
+
+    key = (n, q.device, axis)
+    if key not in b._product_indices:
+        b._product_indices[key] = [torch.tensor(x, device=q.device, dtype=torch.long) for x in (rows, ar, ac)]
+
+    rr, ari, aci = b._product_indices[key]
+
+    out = torch.empty_like(q)
+    ranges = [(owner, *interval(n, owner, b.world)) for owner in range(b.world)] if axis == 1 else [(None, 0, n)]
+    width_limit = min(b.block, max(1, n//2))
+
+    for owner, lo, hi in ranges:
+        for start in range(lo, hi, width_limit):
+            stop = min(hi, start+width_limit)
+            width = stop-start
+            panel = q.new_zeros((n, width))
+
+            if axis == 0:
+                panel[rr] = q[:, start:stop]
+                dist.all_reduce(panel)
+            else:
+                if b.rank == owner:
+                    panel.copy_(q[:, start-lo:stop-lo])
+                dist.broadcast(panel, src=owner)
+
+            partial = torch.zeros_like(panel)
+            partial[ari] = a @ panel[aci]
+
+            if axis == 1:
+                dist.reduce(partial, dst=owner)
+                if b.rank == owner:
+                    out[:, start-lo:stop-lo] = partial
+            else:
+                height = (n+b.world-1)//b.world
+                if n % b.world == 0:
+                    packets = partial
+                else:
+                    packets = q.new_zeros((b.world, height, width))
+                    for rank in range(b.world):
+                        rlo, rhi = interval(n, rank, b.world)
+                        packets[rank, :rhi-rlo] = partial[rlo:rhi]
+
+                received = q.new_empty((height, width))
+                dist.reduce_scatter_tensor(received, packets.view(-1, width))
+                out[:, start:stop] = received[:len(rows)]
+
+    return out
+
+
+def permute_state(b, value, order, side, axis=None):
+    """Stable-key coordinate permutation; ownership is unchanged."""
+    axis = b.axis if axis is None else axis
+    if side != axis:
+        return value.index_select(side, order)
+
+    n = order.numel()
+    lo, hi = interval(n, b.rank, b.world)
+    result = torch.empty_like(value)
+
+    for owner in range(b.world):
+        a, z = interval(n, owner, b.world)
+        for start in range(a, z, b.block):
+            stop = min(z, start+b.block)
+            wanted = order[start:stop]
+            positions = torch.where((wanted >= lo) & (wanted < hi))[0]
+
+            shape = list(value.shape)
+            shape[side] = stop-start
+            packet = value.new_zeros(shape)
+            packet.index_copy_(side, positions, value.index_select(side, wanted[positions]-lo))
+
+            dist.reduce(packet, dst=owner)
+            if b.rank == owner:
+                result.narrow(side, start-lo, stop-start).copy_(packet)
+
+    return result
+
+
+@torch.no_grad()
+def refresh_qr(b, variance):
+    """Refresh bases with QR(GG Q), then permute variance by Rayleigh order.
+
+    Replace the bases only after both QR calls succeed.
+    """
+    if b.dtype != torch.float32 or variance.dtype != torch.float32:
+        raise ValueError('Full QR refresh requires FP32 bases and variance')
+
+    bases, orders, last = [], [], []
+    layouts = getattr(b, 'basis_layouts', (b.axis, b.axis))
+    for side, (n, gram, q) in enumerate(zip(b.shape, b.grams, b.state['Q'])):
+        layout = layouts[side]
+        axis = b.axis if layout == 2 else layout
+        q = move(b, q, (n, n), layout, axis)
+        rows, cols = tp_indices(b, n, axis)
+        if getattr(b, 'native_gram', False) and side == b.axis:
+            gram = move(b, gram, (n, n), 0, 3)
+        power = owner_product(b, gram, q, n, axis) if axis != b.axis else owner_product(b, gram, q, n)
+        del gram
+
+        estimate = q.new_zeros(n)
+        estimate[torch.tensor(cols, device=q.device, dtype=torch.long)] = (q*power).sum(0)
+        dist.all_reduce(estimate)
+
+        order = torch.argsort(estimate, descending=True, stable=True)
+        power = (permute_state(b, power, order, 1, axis) if axis != b.axis
+                 else permute_state(b, power, order, 1))
+
+        work = power  # QR may overwrite the now-dead power product.
+        new = torch.empty_like(q)
+
+        torch.cuda.synchronize()
+        width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
+        stats = householder(work, new, n, rows, cols, width)
+        if stats['backend'] != 'blocked_tp':
+            raise RuntimeError('Blocked TP QR dispatch mismatch')
+
+        torch.cuda.synchronize()
+
+        bases.append(move(b, new, (n, n), axis, layout))
+        orders.append(order)
+        last.append(dict(order=None, estimate=None, diagnostic_capture='disabled',
+                         residual=None, orthogonality=None, validation='disabled',
+                         backend='blocked_tp', sort_policy='stable_exact_keys_v1', qr_dispatch=stats))
+
+    for side, order in enumerate(orders):
+        variance = permute_state(b, variance, order, side)
+
+    b.state['Q'] = bases
+    b.last_refresh = last
+
+    return variance
+
+
+def refresh_rotation(b, state):
+    # The QR backend supports either native 1D orientation; only 2D moment
+    # tiles need to cross the layout boundary for the variance permutation.
+    state['V'] = refresh_qr(b, fp32.native_moment(b, state['V']))
+    b.rotation.update_bases(*b.state['Q'])
+    state['V'] = move(b, state['V'], b.shape, b.axis,
+                               getattr(b, 'moment_layout', b.axis))
+
