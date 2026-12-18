@@ -660,7 +660,11 @@ class GridRotation:
 
 def install_rotation(b, state, width, flags, *, restored=False):
     layouts, moment_layout = layout_spec(b.shape, b.axis, b.grid, flags)
-    if not restored:
+    if not restored and b._delivery_plans is not None:
+        # Both bases arrived in their final column ownership.
+        b.grams[b.axis] = b._deliver_bc(b.grams[b.axis], b.shape[b.axis], 0)
+        b.native_gram = True
+    elif not restored:
         for side, n in enumerate(b.shape):
             b.state['Q'][side] = move(b, b.state['Q'][side], (n, n), b.axis, layouts[side])
         if flags['defer_gram_redistribution']:

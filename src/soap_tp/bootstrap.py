@@ -262,6 +262,8 @@ class TPBootstrap:
         self.rotation = None
         self.scalar_cache = {}
         self._gram_indices = {}
+        self._gram_workspaces = {}
+        self._delivery_plans = None
         self._gram_beta_configuration = None
         # Bootstrap always starts with BC Grams. Ordinary updates may retain
         # the sharded-side Gram in native logical row ownership instead.
@@ -330,9 +332,10 @@ class TPBootstrap:
                                                   interval(n, p, self.world)[1]],
                                                  dtype=torch.int64, device=g.device)
                                     for p in range(self.world)]
-                self._gram_indices[key] = row_index, send_rows, owned, receive_rows, {}, {}
+                self._gram_indices[key] = row_index, send_rows, owned, receive_rows, {}
 
-            row_index, send_rows, owned, receive_rows, workspaces, splits = self._gram_indices[key]
+            row_index, send_rows, owned, receive_rows, splits = self._gram_indices[key]
+            workspaces = self._gram_workspaces.setdefault(key, {})
 
         for j in range(0, n, b):
             with torch.cuda.stream(stream):
@@ -494,8 +497,47 @@ class TPBootstrap:
         work.copy_(-scale_power_two(s, torch.tensor(exponent, device=s.device)))
         return work, exponent
 
+    def _delivery_plan(self, n, axis, device):
+        lo, hi = interval(n, self.rank, self.world)
+        local = indices(n, self.block, self.grid, self.rank)
+        cuts = [bisect_left(local[axis], n*p//self.world) for p in range(self.world+1)]
+        sends = [(z-a)*len(local[1-axis]) for a, z in zip(cuts, cuts[1:])]
+        receives, targets = [], []
+        for src in range(self.world):
+            owner = indices(n, self.block, self.grid, src)
+            shard = owner[axis]
+            part = shard[bisect_left(shard, lo):bisect_left(shard, hi)]
+            size = len(part)*len(owner[1-axis])
+            receives.append(size)
+            if size:
+                targets.append((torch.tensor(part, device=device)-lo,
+                                torch.tensor(owner[1-axis], device=device)))
+        return sends, receives, targets
+
+    def _deliver_bc(self, x, n, axis):
+        key = (n, axis)
+        if key not in self._delivery_plans:
+            self._delivery_plans[key] = self._delivery_plan(n, axis, x.device)
+        sends, receives, targets = self._delivery_plans[key]
+        # Sorted BC ownership already puts each destination's rows (or
+        # columns) together. For column-major Q the send is just a view.
+        send = (x if axis == 0 else x.T).contiguous().view(-1)
+        recv = x.new_empty(sum(receives))
+        dist.all_to_all_single(recv, send, receives, sends)
+        width = recv.numel()//n
+        out = x.new_empty((width, n) if axis == 0 else (n, width))
+        logical = out if axis == 0 else out.T
+        offset = 0
+        for rows, cols in targets:
+            size = len(rows)*len(cols)
+            logical[rows[:, None], cols[None, :]] = recv[offset:offset+size].view(len(rows), len(cols))
+            offset += size
+        return out
+
     def deliver(self, q, n):
         """Pack each BC owner's TP intersections into one sharded exchange."""
+        if self._delivery_plans is not None:
+            return self._deliver_bc(q, n, 1)
         lo, hi = interval(n, self.rank, self.world)
         shape = (hi-lo, n) if self.axis == 0 else (n, hi-lo)
         output = torch.empty(shape, dtype=self.dtype, device="cuda")

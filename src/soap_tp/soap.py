@@ -139,7 +139,8 @@ class DistributedSOAP(torch.optim.Optimizer):
         optimize_validation=False, completion_width=512, recovery_width=512,
         skip_redundant_momentum_rotation=False, shared_gradient_panels=False,
         shared_basis_panels=False, defer_gram_redistribution=False,
-        batch_collectives=False, shape_aware_rotation=False
+        batch_collectives=False, shape_aware_rotation=False,
+        direct_init=False
     ):
         # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
@@ -257,6 +258,7 @@ class DistributedSOAP(torch.optim.Optimizer):
         # Persistent SOAP bootstrap state.
         self._bootstraps = {}
         self._ordinary_groups = {}
+        self._init_plans = {} if direct_init else None
 
         # GPU streams for overlapping panel operations.
         device = parameters[0].device
@@ -294,6 +296,11 @@ class DistributedSOAP(torch.optim.Optimizer):
             recovery_width=group.get('recovery_width', 512)
         )
 
+        if (self._init_plans is not None and group['defer_gram_redistribution']
+                and ordinary.layout_spec(shape, axis, b.grid, group) == ((1, 1), axis)):
+            # The optimizer fixes the rank and the two Gram producer streams.
+            key = (p.device, shape, axis, block, tuple(b.grid))
+            b._gram_indices, b._bc_index_cache, b._delivery_plans = self._init_plans.setdefault(key, ({}, {}, {}))
         b._ordinary_groups = self._ordinary_groups
         b._owns_ordinary_groups = False
         self._bootstraps[p] = b
