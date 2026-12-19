@@ -182,15 +182,15 @@ class DistributedSOAP(torch.optim.Optimizer):
         weight_decay=.01, shampoo_beta=.95, correct_bias=True,
         refresh_interval=10, rotation_width=512, block_size=None,
         process_grid=None, precision='fp32',
-        rank_reduction=False, coupled_gram=False,
-        fuse_sketch_probes=False, wide_completion=False,
-        pipeline_recovery=False, overlap_gram_eigensolve=False,
-        optimize_validation=False, completion_width=512, recovery_width=512,
-        skip_redundant_momentum_rotation=False, shared_gradient_panels=False,
-        shared_basis_panels=False, defer_gram_redistribution=False,
-        batch_collectives=False, shape_aware_rotation=False,
-        direct_init=False, group_ordinary=False, ordinary_batch_size=1,
-        row_built_q=False
+        rank_reduction=True, coupled_gram=True,
+        fuse_sketch_probes=True, wide_completion=True,
+        pipeline_recovery=True, overlap_gram_eigensolve=True,
+        optimize_validation=True, completion_width=512, recovery_width=512,
+        skip_redundant_momentum_rotation=True, shared_gradient_panels=True,
+        shared_basis_panels=True, defer_gram_redistribution=True,
+        batch_collectives=True, shape_aware_rotation=True,
+        direct_init=True, group_ordinary=False, ordinary_batch_size=1,
+        row_built_q=True
     ):
         # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
