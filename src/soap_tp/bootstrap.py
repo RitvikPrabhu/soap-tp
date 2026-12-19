@@ -1280,6 +1280,31 @@ def owner_product(b, a, q, n, axis=None):
     return out
 
 
+def _direct_permutation(b, value, order, side):
+    # Equal shards: invert the destination-to-source permutation and group
+    # each rank's requested coordinates by final owner, in output order.
+    n, p = order.numel(), b.world
+    d = n // p
+    lo = b.rank*d
+    inverse = torch.empty_like(order)
+    inverse.scatter_(0, order, torch.arange(n, device=order.device))
+    positions, send_idx = inverse[lo:lo+d].sort()
+    owners, restore = (order[lo:lo+d] // d).sort(stable=True)
+    cuts = torch.arange(p+1, device=order.device)
+    send_cuts = torch.searchsorted(positions, cuts*d)
+    recv_cuts = torch.searchsorted(owners, cuts)
+
+    send = value.movedim(side, 0).index_select(0, send_idx).contiguous()
+    recv = torch.empty_like(send)
+    # Convert coordinate counts to element counts for a single flat exchange.
+    tx, rx = (torch.stack((send_cuts, recv_cuts)).diff(dim=1)
+              * value.shape[1-side]).tolist()
+    dist.all_to_all_single(recv.view(-1), send.view(-1), rx, tx)
+    result = torch.empty_like(value)
+    result.movedim(side, 0).index_copy_(0, restore, recv)
+    return result
+
+
 def permute_state(b, value, order, side, axis=None):
     """Stable-key coordinate permutation; ownership is unchanged."""
     axis = b.axis if axis is None else axis
@@ -1287,6 +1312,8 @@ def permute_state(b, value, order, side, axis=None):
         return value.index_select(side, order)
 
     n = order.numel()
+    if getattr(b, 'direct_permutation', False) and n and n % b.world == 0:
+        return _direct_permutation(b, value, order, side)
     lo, hi = interval(n, b.rank, b.world)
     result = torch.empty_like(value)
 

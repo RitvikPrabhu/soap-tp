@@ -190,7 +190,7 @@ class DistributedSOAP(torch.optim.Optimizer):
         shared_basis_panels=True, defer_gram_redistribution=True,
         batch_collectives=True, shape_aware_rotation=True,
         direct_init=True, group_ordinary=False, ordinary_batch_size=1,
-        row_built_q=True
+        row_built_q=True, direct_permutation=True
     ):
         # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
@@ -314,6 +314,7 @@ class DistributedSOAP(torch.optim.Optimizer):
         self._ordinary_groups = {}
         self._init_plans = {} if direct_init else None
         self.row_built_q = row_built_q
+        self.direct_permutation = direct_permutation
 
         # GPU streams for overlapping panel operations.
         device = parameters[0].device
@@ -357,6 +358,7 @@ class DistributedSOAP(torch.optim.Optimizer):
             key = (p.device, shape, axis, block, tuple(b.grid))
             b._gram_indices, b._bc_index_cache, b._delivery_plans = self._init_plans.setdefault(key, ({}, {}, {}))
         b.row_built_q = getattr(self, 'row_built_q', False)
+        b.direct_permutation = getattr(self, 'direct_permutation', False)
         b._ordinary_groups = self._ordinary_groups
         b._owns_ordinary_groups = False
         self._bootstraps[p] = b
