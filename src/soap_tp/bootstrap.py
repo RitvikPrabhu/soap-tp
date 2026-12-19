@@ -1101,7 +1101,7 @@ def factor_panel(panel, packed=None, tau=None):
 
 
 @torch.no_grad()
-def householder(a, q, n, rows, cols, block=32, *, q_rows=None):
+def householder(a, q, n, rows, cols, block=32, *, q_rows=None, overlap_q=False):
     if a.dtype != torch.float32 or q.dtype != torch.float32:
         raise ValueError('Blocked TP QR requires FP32')
     if n < 2 or block < 1 or a.shape != (len(rows), len(cols)):
@@ -1137,6 +1137,9 @@ def householder(a, q, n, rows, cols, block=32, *, q_rows=None):
                  panel_backend=panel_identity if a.is_cuda else dict(backend='cpu_torch_geqrf_development'))
     if q_rows is not None:
         stats['q_layout'] = 'row'
+    overlap = overlap_q and col_tp and q_rows is None
+    if overlap:
+        stats['overlap_q'] = True
     for start in range(0, n, block):
         stop = min(n, start+block)
         width = stop-start
@@ -1174,6 +1177,18 @@ def householder(a, q, n, rows, cols, block=32, *, q_rows=None):
                 t[j, j] = tau[j]
                 if j:
                     t[:j, j] = -tau[j]*(t[:j, :j] @ inner[:j, j])
+        # The Q product is independent of the trailing power/R updates.
+        # Row-built Q needs no reduction and retains its existing path.
+        if row_tp or q_rows is not None:
+            q_active, vc = q[:, start:], v
+        else:
+            local_col = min(max(start-clo, 0), len(cols))
+            q_active = q[:, local_col:]
+            vc = v[max(clo-start, 0):max(chi-start, 0)]
+        if overlap:
+            q_dots = q_active @ vc
+            pending = dist.all_reduce(q_dots, async_op=True)
+
         first = min(max(stop-clo, 0), len(cols))
         vr = v[max(rlo-start, 0):max(rhi-start, 0)] if row_tp else v
         if (row_tp and stop < n) or (col_tp and first < len(cols)):
@@ -1189,17 +1204,14 @@ def householder(a, q, n, rows, cols, block=32, *, q_rows=None):
             a[local_active:, start:stop] = rpanel[max(rlo-start, 0):max(rhi-start, 0)]
         elif panel_lo < panel_hi:
             a[start:, panel_lo-clo:panel_hi-clo] = rpanel[:, panel_lo-start:panel_hi-start]
-        # With owned Q rows, apply the full compact reflector locally.
-        if row_tp or q_rows is not None:
-            q_active, vc = q[:, start:], v
+        if overlap:
+            # Join before using the reduced product or reusing panel storage.
+            pending.wait()
         else:
-            local_col = min(max(start-clo, 0), len(cols))
-            q_active = q[:, local_col:]
-            vc = v[max(clo-start, 0):max(chi-start, 0)]
-        dots = q_active @ vc
-        if col_tp and q_rows is None:
-            dist.all_reduce(dots)
-        q_active.addmm_(dots @ t, vc.T, beta=1, alpha=-1)
+            q_dots = q_active @ vc
+            if col_tp and q_rows is None:
+                dist.all_reduce(q_dots)
+        q_active.addmm_(q_dots @ t, vc.T, beta=1, alpha=-1)
     if a.is_cuda:
         stats['panel_calls'] = panel_library.soap_blocked_panel_qr_calls()-panel_calls
         stats['compact_t_calls'] = panel_library.soap_blocked_compact_t_calls()-t_calls
@@ -1373,7 +1385,8 @@ def refresh_qr(b, variance):
         torch.cuda.synchronize()
         width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
         stats = (householder(work, new, n, rows, cols, width, q_rows=q_rows)
-                 if row_built else householder(work, new, n, rows, cols, width))
+                 if row_built else householder(work, new, n, rows, cols, width,
+                                                overlap_q=getattr(b, 'overlap_q', False)))
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
 
