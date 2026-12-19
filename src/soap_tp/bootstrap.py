@@ -1101,12 +1101,17 @@ def factor_panel(panel, packed=None, tau=None):
 
 
 @torch.no_grad()
-def householder(a, q, n, rows, cols, block=32):
+def householder(a, q, n, rows, cols, block=32, *, q_rows=None):
     if a.dtype != torch.float32 or q.dtype != torch.float32:
         raise ValueError('Blocked TP QR requires FP32')
-    if n < 2 or block < 1 or a.shape != q.shape:
+    if n < 2 or block < 1 or a.shape != (len(rows), len(cols)):
         raise ValueError('Invalid blocked TP QR dimensions')
     row_tp, col_tp = len(cols) == n, len(rows) == n
+    if q_rows is None:
+        if a.shape != q.shape:
+            raise ValueError('Invalid blocked TP QR dimensions')
+    elif not col_tp or q.shape != (len(q_rows), n):
+        raise ValueError('Row-built Q requires column-sharded input and owned Q rows')
     if row_tp == col_tp:
         raise ValueError('Blocked QR requires native ROW or COL TP shards')
     if a.is_cuda and panel_library is None:
@@ -1115,7 +1120,12 @@ def householder(a, q, n, rows, cols, block=32):
     t_calls = panel_library.soap_blocked_compact_t_calls() if a.is_cuda else 0
     rr = torch.tensor(rows, device=a.device, dtype=torch.long)
     cc = torch.tensor(cols, device=a.device, dtype=torch.long)
-    q.copy_((rr[:, None] == cc[None, :]).to(a.dtype))
+    # The input and R keep their original ownership. Q may own rows instead.
+    if q_rows is None:
+        q.copy_((rr[:, None] == cc[None, :]).to(a.dtype))
+    else:
+        qr = torch.tensor(q_rows, device=q.device, dtype=torch.long)
+        q.copy_((qr[:, None] == rr[None, :]).to(a.dtype))
     # Even small cases never replicate a full n-by-n input or basis.
     block = min(block, max(1, n//2))
     panel_storage = a.new_empty(n*block)
@@ -1125,6 +1135,8 @@ def householder(a, q, n, rows, cols, block=32):
     clo, chi = (cols[0], cols[-1]+1) if cols else (0, 0)
     stats = dict(backend='blocked_tp', panels=(n+block-1)//block, block=block,
                  panel_backend=panel_identity if a.is_cuda else dict(backend='cpu_torch_geqrf_development'))
+    if q_rows is not None:
+        stats['q_layout'] = 'row'
     for start in range(0, n, block):
         stop = min(n, start+block)
         width = stop-start
@@ -1177,12 +1189,15 @@ def householder(a, q, n, rows, cols, block=32):
             a[local_active:, start:stop] = rpanel[max(rlo-start, 0):max(rhi-start, 0)]
         elif panel_lo < panel_hi:
             a[start:, panel_lo-clo:panel_hi-clo] = rpanel[:, panel_lo-start:panel_hi-start]
-        # Q <- Q H, never a COL-to-ROW conversion or a thin-Q replacement.
-        local_col = min(max(start-clo, 0), len(cols))
-        vc = v if row_tp else v[max(clo-start, 0):max(chi-start, 0)]
-        q_active = q[:, start:] if row_tp else q[:, local_col:]
+        # With owned Q rows, apply the full compact reflector locally.
+        if row_tp or q_rows is not None:
+            q_active, vc = q[:, start:], v
+        else:
+            local_col = min(max(start-clo, 0), len(cols))
+            q_active = q[:, local_col:]
+            vc = v[max(clo-start, 0):max(chi-start, 0)]
         dots = q_active @ vc
-        if col_tp:
+        if col_tp and q_rows is None:
             dist.all_reduce(dots)
         q_active.addmm_(dots @ t, vc.T, beta=1, alpha=-1)
     if a.is_cuda:
@@ -1324,17 +1339,21 @@ def refresh_qr(b, variance):
                  else permute_state(b, power, order, 1))
 
         work = power  # QR may overwrite the now-dead power product.
-        new = torch.empty_like(q)
+        row_built = layout == 1 and getattr(b, 'row_built_q', False)
+        q_rows = tp_indices(b, n, 0)[0] if row_built else None
+        new = q.new_empty((len(q_rows), n)) if row_built else torch.empty_like(q)
 
         torch.cuda.synchronize()
         width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
-        stats = householder(work, new, n, rows, cols, width)
+        stats = (householder(work, new, n, rows, cols, width, q_rows=q_rows)
+                 if row_built else householder(work, new, n, rows, cols, width))
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
 
         torch.cuda.synchronize()
 
-        bases.append(move(b, new, (n, n), axis, layout))
+        # Deliver Q once from the construction layout to the original owners.
+        bases.append(move(b, new, (n, n), 0 if row_built else axis, layout))
         orders.append(order)
         last.append(dict(order=None, estimate=None, diagnostic_capture='disabled',
                          residual=None, orthogonality=None, validation='disabled',
