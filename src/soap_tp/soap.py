@@ -26,7 +26,7 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
               boundaries=False, rank_ceiling=None,
               skip_redundant_momentum_rotation=False, shared_gradient_panels=False,
               shared_basis_panels=False, defer_gram_redistribution=False,
-              batch_collectives=False, shape_aware_rotation=False):
+              batch_collectives=False, shape_aware_rotation=False, _middle=None):
     """Update one FP32 TP shard using an already prepared gradient.
 
     Persistent Adam moments live in `state`. Distributed Gram statistics,
@@ -61,8 +61,9 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
         return
 
     # 1. Optionally compute the Grams and first rotation product together.
-    middle = (rotation.gradient_middle(gradient, shampoo_beta)
-              if rotation.shared_gradient else None)
+    middle = _middle
+    if middle is None and rotation.shared_gradient:
+        middle = rotation.gradient_middle(gradient, shampoo_beta)
     # 2. Adam in rotated coordinates (possibly one completed panel at a time).
     if rotation.shared_basis:
         state['step'] += 1
@@ -115,6 +116,49 @@ def soap_step(param, gradient, state, *, bootstrap, rotation_width=512,
         )
 
 
+def _prepare_ordinary(opt, group):
+    """Run the original Gram and first projection kernels once per matrix.
+
+    Eligible groups use two shared producer streams and one collective guard.
+    All ranks must agree on layouts, optimizer steps and parameter order, as
+    for the original step. Initialization and refresh keep their own guards.
+    """
+    params = group['params']
+    interval = group['refresh_interval']
+    if not params or not interval or len(set(params)) != len(params):
+        return {}
+    for p in params:
+        b = opt._bootstraps.get(p)
+        state = opt.state.get(p)
+        if (b is None or b.rotation is None or not b.rotation.shared_gradient
+                or not state or (state['step'] + 1) % interval == 0):
+            return {}
+        if p.grad is None or p.grad.dtype != torch.float32:
+            raise RuntimeError("TP-SOAP requires FP32 gradients for every shard")
+
+    middles, ready, grams = {}, [], []
+    for p in params:
+        b = opt._bootstraps[p]
+        rot = b.rotation
+        h = torch.zeros_like(rot._logical(p.grad))
+        middles[p] = h
+        def consume(start, stop, packet, h=h, basis=rot.A):
+            h.addmm_(basis[start:stop].T, packet)
+        events = b._start_grams(p.grad, group['shampoo_beta'], defer=True,
+                                panel_consumer=consume)
+        ready.extend(events)
+        grams.extend(b.grams)
+
+    stream = torch.cuda.current_stream(params[0].device)
+    for event in ready:
+        stream.wait_event(event)
+    ok = torch.stack([torch.isfinite(g).all() for g in grams]).all().to(torch.int32)
+    dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+    if not ok.item():
+        raise ValueError("Nonfinite Gram values. Reload state before retrying.")
+    return middles
+
+
 # --- PyTorch optimizer interface and rank-local checkpoints -----------
 
 class DistributedSOAP(torch.optim.Optimizer):
@@ -125,6 +169,11 @@ class DistributedSOAP(torch.optim.Optimizer):
     layouts[param] = (global_shape, axis), with axis 0 or 1.
     Torch WORLD and MPI ranks must match, including parameter order.
     Checkpoints are rank-local; save model weights separately.
+
+    group_ordinary shares the Gram check across a parameter group. With the
+    shared panels, native Gram and momentum shortcut enabled, ordinary_batch_size
+    also batches compatible layers within that group. Use the same settings
+    and parameter order on every rank, including on restart.
     """
 
     def __init__(
@@ -140,7 +189,7 @@ class DistributedSOAP(torch.optim.Optimizer):
         skip_redundant_momentum_rotation=False, shared_gradient_panels=False,
         shared_basis_panels=False, defer_gram_redistribution=False,
         batch_collectives=False, shape_aware_rotation=False,
-        direct_init=False
+        direct_init=False, group_ordinary=False, ordinary_batch_size=1
     ):
         # Require matching Torch and MPI ranks.
         if not dist.is_initialized():
@@ -149,6 +198,10 @@ class DistributedSOAP(torch.optim.Optimizer):
         if tp_group is not None and tp_group is not dist.group.WORLD:
             raise ValueError("Only Torch WORLD is supported")
 
+        if type(ordinary_batch_size) is not int or ordinary_batch_size < 1:
+            raise ValueError("ordinary_batch_size must be a positive integer")
+        self.ordinary_batch_size = ordinary_batch_size
+        self.group_ordinary = group_ordinary
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
 
@@ -321,6 +374,18 @@ class DistributedSOAP(torch.optim.Optimizer):
             )}
             kwargs.update(ordinary.options(group))
 
+            self.last_batched_ordinary = 0
+            prepared = {}
+            if getattr(self, 'group_ordinary', False):
+                layers = getattr(self, 'ordinary_batch_size', 1)
+                if layers > 1:
+                    from . import layer_batches
+                    if layer_batches.run(self, group, layers):
+                        self.last_batched_ordinary = self.last_prepared_ordinary = len(group['params'])
+                        continue
+                prepared = _prepare_ordinary(self, group)
+            self.last_prepared_ordinary = len(prepared)
+
             for p in group['params']:
                 g = p.grad
                 if g is None or g.dtype != torch.float32:
@@ -333,7 +398,7 @@ class DistributedSOAP(torch.optim.Optimizer):
                 ceiling = (None if rank_ceilings is None or bootstrap.rotation is not None
                            else rank_ceilings.get(p))
                 soap_step(p, g, self.state[p], bootstrap=bootstrap,
-                          rank_ceiling=ceiling, **kwargs)
+                          rank_ceiling=ceiling, _middle=prepared.pop(p, None), **kwargs)
 
     def state_dict(self):
         packed = super().state_dict()
