@@ -153,8 +153,8 @@ class DistributedSOAP(torch.optim.Optimizer):
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
 
-        if self.world not in (2, 4, 8):
-            raise ValueError("TP-SOAP requires 2, 4, or 8 ranks")
+        if self.world not in (1, 2, 4, 8):
+            raise ValueError("TP-SOAP requires 1, 2, 4, or 8 ranks")
 
         if mpi_comm is None or (
             mpi_comm.rank, mpi_comm.size

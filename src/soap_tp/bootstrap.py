@@ -120,7 +120,9 @@ class ELPA:
             raise ValueError("ELPA requires FP32 GPU input")
 
         nr, nc = work.shape
-        if not nr or not nc or nr * nc >= n * n or work.stride() != (1, nr):
+        valid_size = ((tuple(grid) == (1, 1) and (nr, nc) == (n, n))
+                      if comm.size == 1 else nr * nc < n * n)
+        if not nr or not nc or not valid_size or work.stride() != (1, nr):
             raise ValueError("ELPA requires a proper column-major BC shard")
 
         error = C.c_int()
@@ -212,11 +214,11 @@ class TPBootstrap:
         if precision != 'fp32' or dtype not in (None, torch.float32) or solver != 1:
             raise ValueError("TPBootstrap supports FP32 ELPA1 only")
 
-        if comm.size not in (2, 4, 8):
-            raise ValueError("Two, four or eight ranks required")
+        if comm.size not in (1, 2, 4, 8):
+            raise ValueError("One, two, four or eight ranks required")
 
         if grid is None:
-            grid = {2: (1, 2), 4: (2, 2), 8: (2, 4)}[comm.size]
+            grid = {1: (1, 1), 2: (1, 2), 4: (2, 2), 8: (2, 4)}[comm.size]
 
         if math.prod(grid) != comm.size or shard_dim not in (0, 1):
             raise ValueError("Matching process grid and row/column TP required")
@@ -1101,12 +1103,14 @@ def factor_panel(panel, packed=None, tau=None):
 
 
 @torch.no_grad()
-def householder(a, q, n, rows, cols, block=32, *, q_rows=None, overlap_q=False):
+def householder(a, q, n, rows, cols, block=32, *, q_rows=None, overlap_q=False, axis=None):
     if a.dtype != torch.float32 or q.dtype != torch.float32:
         raise ValueError('Blocked TP QR requires FP32')
     if n < 2 or block < 1 or a.shape != (len(rows), len(cols)):
         raise ValueError('Invalid blocked TP QR dimensions')
     row_tp, col_tp = len(cols) == n, len(rows) == n
+    if row_tp and col_tp and dist.get_world_size() == 1 and axis in (0, 1):
+        row_tp, col_tp = axis == 0, axis == 1
     if q_rows is None:
         if a.shape != q.shape:
             raise ValueError('Invalid blocked TP QR dimensions')
@@ -1384,9 +1388,9 @@ def refresh_qr(b, variance):
 
         torch.cuda.synchronize()
         width = 64 if _tuned_blocks(b.shape, b.world, b.grid) else 32
-        stats = (householder(work, new, n, rows, cols, width, q_rows=q_rows)
+        stats = (householder(work, new, n, rows, cols, width, q_rows=q_rows, axis=axis)
                  if row_built else householder(work, new, n, rows, cols, width,
-                                                overlap_q=getattr(b, 'overlap_q', False)))
+                                                overlap_q=getattr(b, 'overlap_q', False), axis=axis))
         if stats['backend'] != 'blocked_tp':
             raise RuntimeError('Blocked TP QR dispatch mismatch')
 
