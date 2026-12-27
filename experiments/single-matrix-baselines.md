@@ -15,3 +15,19 @@ splitting and CUDA graphs off. Set `--soap-precondition-frequency 10` and
 Before timing, compare every shard against a one-rank reference through the first refresh
 and the following update. The first call only initializes SOAP. With one matrix, Canzona's
 rank-local `group["updated"]` flag may cause non-owners to skip applying the returned update.
+
+## Blockwise SOAP
+
+Run `git submodule update --init -- experiments/reference/SOAP` from the repository root.
+Each TP rank preconditions its own FP32 weight shard independently. This changes the
+update because the optimizer omits correlations between shards.
+
+```python
+from experiments.reference.SOAP.soap import SOAP
+
+# Once per rank, using that rank's local parameter and the same learning rate.
+optimizer = SOAP([local_weight], lr=lr, precondition_frequency=10,
+                 max_precond_dim=max(local_weight.shape))
+# After each backward pass populates local_weight.grad
+optimizer.step()
+```
